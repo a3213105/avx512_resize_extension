@@ -1,0 +1,18 @@
+include README.md
+include README_CN.md
+include IMPLEMENTATION_STATUS.md
+include VERIFICATION_GUIDE.md
+include PYTORCH_AVX512_ANALYSIS.md
+include LICENSE
+include setup.py
+include pyproject.toml
+recursive-include avx512_resize_extension *.py
+recursive-include src *.cpp *.h
+recursive-include tests *.py
+recursive-include scripts *.sh
+global-exclude *.pyc
+global-exclude __pycache__
+global-exclude .git*
+global-exclude build
+global-exclude dist
+global-exclude *.egg-info
