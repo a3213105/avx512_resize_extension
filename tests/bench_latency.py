@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""
+Latency benchmark: PyTorch native vs AVX-512 kernels.
+
+Takes one or more [in_shape -> out_shape] cases and an iteration count, and
+reports average and P99 latency per call for:
+  * torch F.interpolate on float32 input (PyTorch's accuracy ground-truth path)
+  * torch F.interpolate on uint8 input (PyTorch's native uint8 path)
+  * this extension (bilinear / bicubic; NHWC C3 bilinear route via --rgb-path)
+
+Only warm calls are timed: each case and variant is warmed up first (which
+also pre-builds the resize plan), tensors are pre-materialized, and the clock
+wraps only the resize op itself.
+
+Usage:
+    python tests/bench_latency.py --case 16,3,720,1280,1080,1920 --iters 100
+    python tests/bench_latency.py --case 16,3,1080,1920,540,960,nhwc
+    python tests/bench_latency.py \
+        --case 16,3,720,1280,1080,1920,nhwc \
+        --case 16,3,1080,1920,540,960,nhwc \
+        --case 16,1,720,1280,1080,1920 \
+        --iters 200 --modes bilinear bicubic
+"""
+
+import argparse
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import torch
+import torch.nn.functional as F
+
+import avx512_resize_extension as avx
+
+
+def bench(fn, iters):
+    """Warm up, then time `iters` calls; returns (avg_ms, p99_ms)."""
+    for _ in range(max(2, iters // 10)):
+        fn()
+    samples = torch.empty(iters, dtype=torch.float64)
+    for i in range(iters):
+        t0 = time.perf_counter_ns()
+        fn()
+        samples[i] = (time.perf_counter_ns() - t0) / 1e6
+    return float(samples.mean()), float(samples.quantile(0.99))
+
+
+def run_case(n, c, h_in, w_in, h_out, w_out, layout, iters, modes, rgb_path):
+    channels_last = layout == "nhwc"
+    torch.manual_seed(0)
+    x = torch.randint(0, 256, (n, c, h_in, w_in), dtype=torch.uint8)
+    if channels_last:
+        x = x.to(memory_format=torch.channels_last)
+    xf = x.float()
+    size = (h_out, w_out)
+
+    print(f"\nN{n} C{c} {h_in}x{w_in} -> {h_out}x{w_out} "
+          f"{'NHWC' if channels_last else 'NCHW'}   ({iters} iters, warm)")
+    print(f"  {'mode':9s} {'variant':10s} {'avg ms':>10s} {'p99 ms':>10s}")
+    for mode in modes:
+        torch_f32 = bench(
+            lambda: F.interpolate(xf, size=size, mode=mode, align_corners=False),
+            iters)
+        torch_u8 = bench(
+            lambda: F.interpolate(x, size=size, mode=mode, align_corners=False,
+                                  antialias=False),
+            iters)
+        avx512 = bench(
+            lambda: avx.resize(x, size, mode=mode, align_corners=False,
+                               rgb_path=rgb_path),
+            iters)
+        for name, (avg, p99) in (("torch-f32", torch_f32),
+                                 ("torch-u8", torch_u8),
+                                 ("avx512", avx512)):
+            print(f"  {mode:9s} {name:10s} {avg:10.3f} {p99:10.3f}")
+        for name, cand in (("f32", torch_f32), ("u8", torch_u8)):
+            print(f"  {mode:9s} vs torch-{name:<3s} avg "
+                  f"{cand[0] / avx512[0]:8.2f}x  p99 {cand[1] / avx512[1]:8.2f}x")
+
+
+def parse_case(text):
+    parts = [p.strip().lower() for p in text.split(",")]
+    if len(parts) not in (6, 7):
+        raise SystemExit(f"--case needs 'N,C,HIN,WIN,HOUT,WOUT[,nchw|nhwc]': {text!r}")
+    n, c, h_in, w_in, h_out, w_out = (int(p) for p in parts[:6])
+    layout = parts[6] if len(parts) == 7 else "nchw"
+    if layout not in ("nchw", "nhwc"):
+        raise SystemExit(f"--case layout must be nchw or nhwc: {text!r}")
+    if min(n, c, h_in, w_in, h_out, w_out) < 1 or not (1 <= c <= 4):
+        raise SystemExit("all sizes must be positive and channels <= 4")
+    return n, c, h_in, w_in, h_out, w_out, layout
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--case", action="append", required=True,
+                        metavar="N,C,HIN,WIN,HOUT,WOUT[,nchw|nhwc]",
+                        help="one comma-separated case per --case flag, repeatable")
+    parser.add_argument("--iters", type=int, default=100,
+                        help="timed iterations per variant (default 100)")
+    parser.add_argument("--modes", nargs="+", default=["bilinear"],
+                        choices=("bilinear", "bicubic"))
+    parser.add_argument("--rgb-path", choices=("cached", "cached_nosplit", "legacy"),
+                        default="cached",
+                        help="NHWC C3 bilinear path used by the extension")
+    args = parser.parse_args()
+
+    if not avx.is_available():
+        raise SystemExit("AVX-512 extension not available on this machine. "
+                         "Run tests/verify_install.py first.")
+    print(f"extension: {avx.get_version()}   iters: {args.iters}   "
+          f"rgb_path: {args.rgb_path}   torch threads: {torch.get_num_threads()}")
+    for text in args.case:
+        run_case(*parse_case(text), args.iters, args.modes, args.rgb_path)
+    print()
+
+
+if __name__ == "__main__":
+    main()

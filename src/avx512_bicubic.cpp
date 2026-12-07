@@ -307,7 +307,7 @@ AVX512_TARGET static void bicubic_vertical_row(
         for (int tap = 0; tap < 4; ++tap) {
             sum = madd(sum, _mm512_loadu_ps(horizontal_rows[tap] + i), weights[tap]);
         }
-        avx512_resize::store_u8x16_wrap(sum, output_row + i, count);
+        avx512_resize::store_u8x16(sum, output_row + i, count);
     }
 }
 

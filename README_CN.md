@@ -49,7 +49,7 @@ NHWC RGB（C=3）的直接 Bilinear 调用可通过 `rgb_path` 选择路径：`"
 运行已有准确性测试：
 
 ```bash
-OMP_NUM_THREADS=4 python tests/test_all_modes.py
+OMP_NUM_THREADS=4 python tests/check_accuracy.py --shape 2,3,128,128 --out 256 256
 ```
 
 测试参考为 float 插值后转换成 `uint8`。两个 mode 均通过已有的 5 个测试，最大字节差异为 1。额外矩阵最大差异为 1：Bilinear 20 组；Bicubic 28 组（含 NHWC C2）；NHWC C3 V7 路径/对齐组合 24 组。三种 RGB 路径逐字节一致。
@@ -81,7 +81,7 @@ PyTorch 原生 uint8 Bicubic 使用独立的定点实现。本扩展当前遵循
 运行 benchmark：
 
 ```bash
-OMP_NUM_THREADS=4 python tests/benchmark_performance.py --quick
+OMP_NUM_THREADS=4 python tests/bench_latency.py --case 2,3,128,128,256,256 --iters 100
 ```
 
 实现和验证细节见 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) 与 [VERIFICATION_GUIDE.md](VERIFICATION_GUIDE.md)。

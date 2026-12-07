@@ -15,7 +15,7 @@ The AVX-512 kernels use target-specific compiler attributes and runtime CPUID/XC
 Run the existing reference suite:
 
 ```bash
-OMP_NUM_THREADS=4 python tests/test_all_modes.py
+OMP_NUM_THREADS=4 python tests/check_accuracy.py --shape 2,3,128,128 --out 256 256
 ```
 
 It compares both modes to `torch.nn.functional.interpolate` on float input followed by `.to(torch.uint8)`. Current result: 5/5 Bilinear and 5/5 Bicubic cases pass, with maximum difference 1.
@@ -29,7 +29,7 @@ Note: PyTorch's direct uint8 Bicubic path uses a separate fixed-point implementa
 Run the quick benchmark:
 
 ```bash
-OMP_NUM_THREADS=4 python tests/benchmark_performance.py --quick
+OMP_NUM_THREADS=4 python tests/bench_latency.py --case 2,3,128,128,256,256 --iters 100
 ```
 
 Latest snapshot for `(1, 3, 256, 256) -> (512, 512)`:

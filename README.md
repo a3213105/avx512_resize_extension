@@ -49,7 +49,7 @@ For direct Bilinear calls on NHWC RGB tensors, `rgb_path` selects the implementa
 Run the existing accuracy suite:
 
 ```bash
-OMP_NUM_THREADS=4 python tests/test_all_modes.py
+OMP_NUM_THREADS=4 python tests/check_accuracy.py --shape 2,3,128,128 --out 256 256
 ```
 
 It compares against float interpolation followed by conversion to `uint8`. Both modes pass all 5 existing cases with maximum byte difference 1. Additional matrices passed with maximum difference 1: 20 Bilinear cases, 28 Bicubic cases including NHWC C2, and 24 NHWC C3 V7 path/alignment cases. All RGB path variants match byte-for-byte.
@@ -81,7 +81,7 @@ These are short single-host measurements; gains vary with scale and block mix. O
 Run the benchmark with:
 
 ```bash
-OMP_NUM_THREADS=4 python tests/benchmark_performance.py --quick
+OMP_NUM_THREADS=4 python tests/bench_latency.py --case 2,3,128,128,256,256 --iters 100
 ```
 
 See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) and [VERIFICATION_GUIDE.md](VERIFICATION_GUIDE.md) for implementation and verification details.

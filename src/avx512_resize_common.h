@@ -58,22 +58,11 @@ AVX512_TARGET inline void store_u8x16(__m512 values, uint8_t* output, int count)
     const __m512 zero = _mm512_setzero_ps();
     const __m512 max_value = _mm512_set1_ps(255.0f);
     const __m512 clamped = _mm512_min_ps(_mm512_max_ps(values, zero), max_value);
-    const __m512i integers = _mm512_cvttps_epi32(clamped);
+    // Round to nearest before truncation: values are >= 0 after clamping, so
+    // adding 0.5f plus cvttps implements round-half-up, matching torch's
+    // rounding of the float reference within +/-1 ulp of the float math.
+    const __m512i integers = _mm512_cvttps_epi32(_mm512_add_ps(clamped, _mm512_set1_ps(0.5f)));
     const __m256i words = _mm512_cvtusepi32_epi16(integers);
-    const __m128i bytes = _mm256_cvtusepi16_epi8(words);
-    alignas(16) uint8_t packed[16];
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(packed), bytes);
-    if (count == 16) {
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(output), bytes);
-    } else {
-        std::memcpy(output, packed, static_cast<size_t>(count));
-    }
-}
-
-AVX512_TARGET inline void store_u8x16_wrap(__m512 values, uint8_t* output, int count) {
-    const __m512i integers = _mm512_cvttps_epi32(values);
-    const __m512i low_bytes = _mm512_and_si512(integers, _mm512_set1_epi32(0xFF));
-    const __m256i words = _mm512_cvtusepi32_epi16(low_bytes);
     const __m128i bytes = _mm256_cvtusepi16_epi8(words);
     alignas(16) uint8_t packed[16];
     _mm_storeu_si128(reinterpret_cast<__m128i*>(packed), bytes);
