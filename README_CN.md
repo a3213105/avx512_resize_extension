@@ -7,10 +7,10 @@ PyPI distribution 名为 `pytorch-resize-avx512-extension`；Python import 名�
 ## 支持的输入
 
 - 4D CPU `uint8` 张量，连续 NCHW 或 channels-last 布局
-- NCHW 支持 1-4 个通道；channels-last 支持 3-4 个通道
+- 定点路径的 NCHW 和 channels-last 均支持 1-4 个通道
 - 输入和输出的空间尺寸必须大于 0
-- 自动拦截 PyTorch 调用时，H 和 W 都必须发生变化
-- 仅支持 Bilinear 和 Bicubic
+- 自动拦截支持显式输出尺寸且不启用 antialias 的调用
+- 定点 Bilinear 需要 AVX-512VBMI；定点 Bicubic 需要 AVX-512BW
 
 ## 安装和构建
 
@@ -31,6 +31,7 @@ import avx512_resize_extension as resize_ext
 
 # 直接调用
 result = resize_ext.resize(input_tensor, size=(512, 512), mode="bilinear")
+result_u8 = resize_ext.resize(input_tensor, size=(512, 512), mode="bilinear_u8")
 
 # 或可选地拦截 torch.nn.functional.interpolate
 resize_ext.enable()
@@ -40,7 +41,7 @@ result = torch.nn.functional.interpolate(
 resize_ext.disable()
 ```
 
-直接调用支持 `mode="bilinear"` 和 `mode="bicubic"`。自动包装遇到不支持的输入时会回退到 PyTorch。
+直接调用的 `mode="bilinear"` 和 `mode="bicubic"` 保留原浮点内核；`mode="bilinear_u8"` 和 `mode="bicubic_u8"` 使用新的定点内核。自动拦截符合条件的 uint8 调用时使用定点内核；输入不支持、CPU 指令不可用、使用 `scale_factor` 或 antialias 时回退到 PyTorch。`rgb_path` 仅用于原 Bilinear 内核。
 
 NHWC RGB（C=3）的直接 Bilinear 调用可通过 `rgb_path` 选择路径：`"cached"`（默认，含 SPLIT8）、`"cached_nosplit"`（A/B 对照）或 `"legacy"`（原 dword gather 路径）。其它布局和通道数继续使用现有路径。
 
@@ -54,7 +55,11 @@ OMP_NUM_THREADS=4 python tests/check_accuracy.py --shape 2,3,128,128 --out 256 2
 
 测试参考为 float 插值后转换成 `uint8`。两个 mode 均通过已有的 5 个测试，最大字节差异为 1。额外矩阵最大差异为 1：Bilinear 20 组；Bicubic 28 组（含 NHWC C2）；NHWC C3 V7 路径/对齐组合 24 组。三种 RGB 路径逐字节一致。
 
-PyTorch 原生 uint8 Bicubic 使用独立的定点实现。本扩展当前遵循 float 参考的转换语义，不保证与原生 uint8 路径逐位一致。
+原浮点内核遵循 float 参考的转换语义，不保证与 PyTorch 原生 uint8 路径逐位一致。新定点内核以 `antialias=False` 的 PyTorch 原生 uint8 路径为目标，可针对当前 PyTorch 版本验证：
+
+```bash
+OMP_NUM_THREADS=4 python -m unittest discover -s tests -p test_u8_integration.py -v
+```
 
 ## 性能快照
 

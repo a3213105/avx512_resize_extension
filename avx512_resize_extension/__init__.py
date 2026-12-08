@@ -22,6 +22,8 @@ import warnings
 # Import the C++ extensions implemented by this package.
 _C_bilinear = None
 _C_bicubic = None
+_C_bilinear_u8 = None
+_C_bicubic_u8 = None
 
 try:
     import avx512_resize_extension._C_bilinear as _C_bilinear
@@ -44,6 +46,30 @@ except ImportError:
         warnings.warn(
             f"Failed to import AVX512BW bicubic C++ extension: {e}. "
             "The extension will not be available.",
+            ImportWarning
+        )
+
+try:
+    import avx512_resize_extension._C_bilinear_u8 as _C_bilinear_u8
+except ImportError:
+    try:
+        from . import _C_bilinear_u8
+    except ImportError as e:
+        warnings.warn(
+            f"Failed to import AVX512BW bilinear u8 C++ extension: {e}. "
+            "The u8 bilinear path will not be available.",
+            ImportWarning
+        )
+
+try:
+    import avx512_resize_extension._C_bicubic_u8 as _C_bicubic_u8
+except ImportError:
+    try:
+        from . import _C_bicubic_u8
+    except ImportError as e:
+        warnings.warn(
+            f"Failed to import AVX512BW bicubic u8 C++ extension: {e}. "
+            "The u8 bicubic path will not be available.",
             ImportWarning
         )
 
@@ -71,10 +97,14 @@ class AVX512ResizeExtension:
     def is_available(self) -> bool:
         """Check if AVX512BW is available on the current CPU."""
         # Check if any extension is available
-        for ext in [_C_bilinear, _C_bicubic]:
+        for ext, check in [(_C_bilinear, 'has_avx512bw'),
+                           (_C_bicubic, 'check_avx512bw'),
+                           (_C_bilinear_u8, 'has_avx512vbmi'),
+                           (_C_bicubic_u8, 'check_avx512bw')]:
             if ext is not None:
                 try:
-                    return ext.has_avx512bw()
+                    if getattr(ext, check)():
+                        return True
                 except Exception:
                     continue
         return False
@@ -155,25 +185,26 @@ class AVX512ResizeExtension:
                 recompute_scale_factor, antialias
             )
 
-        # Check if we can use AVX-512BW
-        if not self._can_use_avx512(input, size):
+        if (scale_factor is not None or antialias or recompute_scale_factor or
+                align_corners not in (None, False, True) or
+                not self._can_use_avx512(input, size)):
             return self._original_interpolate(
                 input, size, scale_factor, mode, align_corners,
                 recompute_scale_factor, antialias
             )
 
         try:
-            # Select appropriate extension based on mode
-            if mode == 'bilinear' and _C_bilinear is not None:
-                return _C_bilinear.resize(input, size, align_corners if align_corners else False)
-            elif mode == 'bicubic' and _C_bicubic is not None:
-                return _C_bicubic.resize(input, size, align_corners if align_corners else False)
-            else:
-                # Fall back to original implementation if extension not available
-                return self._original_interpolate(
-                    input, size, scale_factor, mode, align_corners,
-                    recompute_scale_factor, antialias
-                )
+            ext = _C_bilinear_u8 if mode == 'bilinear' else _C_bicubic_u8
+            available = (ext is not None and
+                         (ext.has_avx512vbmi() if mode == 'bilinear'
+                          else ext.check_avx512bw()))
+            if available:
+                output_size = (size, size) if isinstance(size, int) else size
+                return ext.resize(input, output_size, bool(align_corners))
+            return self._original_interpolate(
+                input, size, scale_factor, mode, align_corners,
+                recompute_scale_factor, antialias
+            )
         except Exception as e:
             # Fall back to original implementation on error
             warnings.warn(
@@ -203,16 +234,15 @@ class AVX512ResizeExtension:
                 input, size, scale_factor, align_corners
             )
 
-        # Check if we can use AVX-512BW
-        if not self._can_use_avx512(input, size):
+        if scale_factor is not None or not self._can_use_avx512(input, size):
             return self._original_upsample_bilinear2d(
                 input, size, scale_factor, align_corners
             )
 
         try:
-            # Use AVX-512BW implementation
-            if _C_bilinear is not None:
-                return _C_bilinear.resize(input, size, align_corners)
+            if _C_bilinear_u8 is not None and _C_bilinear_u8.has_avx512vbmi():
+                output_size = (size, size) if isinstance(size, int) else size
+                return _C_bilinear_u8.resize(input, output_size, align_corners)
             else:
                 return self._original_upsample_bilinear2d(
                     input, size, scale_factor, align_corners
@@ -238,26 +268,22 @@ class AVX512ResizeExtension:
         Returns True if:
         - Input is 4D (NCHW or NHWC)
         - Input dtype is uint8
-        - Both spatial axes are being resized
         - Channel count is 1-4
         - Layout is contiguous or channels-last
         """
-        # Check dimensions
-        if input.dim() != 4:
+        if input.device.type != 'cpu' or input.dim() != 4:
             return False
 
         # Check dtype
         if input.dtype != torch.uint8:
             return False
 
-        # Check if both axes are being resized
-        if size is None:
+        if isinstance(size, int) and not isinstance(size, bool):
+            size = (size, size)
+        if (not isinstance(size, (tuple, list)) or len(size) != 2 or
+                any(type(value) is not int or value <= 0 for value in size)):
             return False
-
-        H_in, W_in = input.size(2), input.size(3)
-        H_out, W_out = size[0], size[1]
-
-        if H_in == H_out or W_in == W_out:
+        if input.size(2) <= 0 or input.size(3) <= 0:
             return False
 
         # Check channel count
@@ -266,21 +292,7 @@ class AVX512ResizeExtension:
             return False
 
         # Check layout
-        is_channels_last = input.is_contiguous(memory_format=torch.channels_last)
-
-        if is_channels_last:
-            # Channels-last requires 3 or 4 channels
-            if C != 3 and C != 4:
-                return False
-            # Check width constraint
-            if C * W_in < 8:
-                return False
-        else:
-            # Contiguous layout requires width >= 4
-            if W_in < 4:
-                return False
-
-        return True
+        return input.is_contiguous() or input.is_contiguous(memory_format=torch.channels_last)
 
     def resize(
         self,
@@ -296,7 +308,7 @@ class AVX512ResizeExtension:
         Args:
             input: Input tensor (NCHW or NHWC format, uint8 dtype)
             size: Output size (H, W)
-            mode: Interpolation mode ('bilinear', 'bicubic')
+            mode: 'bilinear', 'bicubic', 'bilinear_u8', or 'bicubic_u8'
             align_corners: Whether to align corners (default: False)
             rgb_path: NHWC C3 Bilinear path: 'cached', 'cached_nosplit', or 'legacy'.
 
@@ -306,7 +318,7 @@ class AVX512ResizeExtension:
         Raises:
             RuntimeError: If AVX512BW is not available or input is not supported
 
-        Note: Only 'bilinear' and 'bicubic' modes are implemented.
+        The u8 modes use fixed-point arithmetic and match PyTorch's uint8 path.
         """
         if not self.is_available:
             raise RuntimeError(
@@ -314,21 +326,25 @@ class AVX512ResizeExtension:
                 "Cannot use AVX-512BW resize."
             )
 
-        # Select appropriate extension based on mode
-        if mode == 'bilinear' and _C_bilinear is not None:
+        if mode == 'bilinear_u8' and _C_bilinear_u8 is not None:
+            return _C_bilinear_u8.resize(input, size, align_corners)
+        elif mode == 'bicubic_u8' and _C_bicubic_u8 is not None:
+            return _C_bicubic_u8.resize(input, size, align_corners)
+        elif mode == 'bilinear' and _C_bilinear is not None:
             return _C_bilinear.resize(input, size, align_corners, rgb_path=rgb_path)
         elif mode == 'bicubic' and _C_bicubic is not None:
             return _C_bicubic.resize(input, size, align_corners)
         else:
             raise RuntimeError(
                 f"Mode '{mode}' is not supported or extension not available. "
-                "Supported modes: 'bilinear', 'bicubic'."
+                "Supported modes: 'bilinear', 'bicubic', 'bilinear_u8', 'bicubic_u8'."
             )
 
     def get_version(self) -> str:
         """Get the extension version."""
         versions = []
-        for name, ext in [('bilinear', _C_bilinear), ('bicubic', _C_bicubic)]:
+        for name, ext in [('bilinear', _C_bilinear), ('bicubic', _C_bicubic),
+                  ('bilinear_u8', _C_bilinear_u8), ('bicubic_u8', _C_bicubic_u8)]:
             if ext is not None:
                 try:
                     versions.append(f"{name}: {ext.get_version()}")
@@ -339,7 +355,8 @@ class AVX512ResizeExtension:
     def get_build_info(self) -> str:
         """Get build information."""
         infos = []
-        for name, ext in [('bilinear', _C_bilinear), ('bicubic', _C_bicubic)]:
+        for name, ext in [('bilinear', _C_bilinear), ('bicubic', _C_bicubic),
+                  ('bilinear_u8', _C_bilinear_u8), ('bicubic_u8', _C_bicubic_u8)]:
             if ext is not None:
                 try:
                     infos.append(f"\n=== {name.upper()} ===\n{ext.get_build_info()}")
@@ -403,7 +420,7 @@ def resize(
     Args:
         input: Input tensor (NCHW or NHWC format, uint8 dtype)
         size: Output size (H, W)
-        mode: Interpolation mode ('bilinear' or 'bicubic')
+        mode: 'bilinear', 'bicubic', 'bilinear_u8', or 'bicubic_u8'
         align_corners: Whether to align corners (default: False)
         rgb_path: NHWC C3 Bilinear path ('cached', 'cached_nosplit', 'legacy')
 
@@ -429,3 +446,64 @@ def get_build_info() -> str:
 # Module metadata
 __version__ = "0.3.0"
 __license__ = "BSD-3-Clause"
+
+
+# Auto-configuration functions
+def set_auto_config(enabled: bool = True) -> None:
+    """
+    Enable or disable automatic optimization configuration.
+
+    When enabled (default), the extension automatically selects optimal
+    optimization flags based on input dimensions and layout:
+    - Bilinear: opt_flags and rgb_path are auto-selected
+    - Bicubic: all options (vbmi, pack64, pad_lines, etc.) are auto-selected
+
+    Args:
+        enabled: True to enable auto-config, False to disable
+    """
+    # Auto-config is now always enabled in C++ code
+    # This function is kept for backward compatibility
+    if not enabled:
+        warnings.warn(
+            "Auto-configuration is always enabled in the current version. "
+            "Manual configuration via set_opt_flags/set_option is still supported.",
+            UserWarning
+        )
+
+
+def get_auto_config_info() -> dict:
+    """
+    Get information about current auto-configuration settings.
+
+    Returns:
+        Dictionary with current configuration info
+    """
+    info = {
+        'auto_config_enabled': True,
+        'bilinear': {},
+        'bicubic': {}
+    }
+
+    if _C_bilinear is not None:
+        try:
+            info['bilinear']['opt_flags'] = _C_bilinear.get_opt_flags()
+        except Exception:
+            pass
+
+    if _C_bicubic is not None:
+        # Bicubic options are internal, not exposed via API
+        info['bicubic']['auto_configured'] = True
+
+    return info
+
+
+def print_auto_config_info() -> None:
+    """Print current auto-configuration information."""
+    info = get_auto_config_info()
+    print("=== AVX-512 Resize Auto-Configuration ===")
+    print(f"Auto-config enabled: {info['auto_config_enabled']}")
+    if info['bilinear']:
+        print(f"Bilinear opt_flags: {info['bilinear'].get('opt_flags', 'N/A')}")
+    if info['bicubic']:
+        print(f"Bicubic: Auto-configured based on input dimensions")
+    print("=" * 40)
