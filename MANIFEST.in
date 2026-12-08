@@ -8,8 +8,8 @@ include setup.py
 include pyproject.toml
 recursive-include avx512_resize_extension *.py
 recursive-include src *.cpp *.h
-recursive-include tests *.py
-recursive-include scripts *.sh
+recursive-include tests *.py *.sh
+recursive-include scripts *.py *.sh
 global-exclude *.pyc
 global-exclude __pycache__
 global-exclude .git*
