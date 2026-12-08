@@ -1,24 +1,47 @@
 /*
- * AVX-512BW Optimized Bilinear Resize for PyTorch
+ * AVX-512BW Optimized Bilinear Resize for PyTorch  (v0.4.1)
  *
- * This module provides AVX-512 Bilinear kernels for CPU uint8 tensors, with an
- * optional runtime-dispatched AVX-512VBMI path for channels-last RGB inputs.
+ * AVX-512 bilinear kernels for CPU uint8 tensors.
  *
  * Features:
- * - Supports NCHW and NHWC (channels-last) layouts
- * - Supports 1-4 channels
- * - Runtime CPU detection for AVX512BW support
- * - Automatic fallback to PyTorch's implementation when not applicable
+ * - NCHW (C = 1..4) and NHWC / channels-last (C = 2..4) layouts
+ * - NHWC C=3: runtime-dispatched AVX-512VBMI block path (PERMB/PERMT2B/SPLIT8/gather)
+ * - NHWC C=2: pair-gather path (new in v0.4.1, AVX-512BW only)
+ * - NHWC C=4: RGBA gather path with in-register interleave
+ * - Runtime CPU detection; the Python wrapper throws when not applicable so the
+ *   caller can fall back to PyTorch.
+ *
+ * v0.4.1: NHWC C=2 pair-gather path.
+ *   For each output pixel the right source pixel is left or left + 1, so one
+ *   4-byte gather at byte 2*left returns [L0 L1 R0 R1]: one gather per 16
+ *   output pixels (32 elements) instead of 2-4 gathers in the generic path.
+ *   At the clamped right edge (right == left == W_in-1) the window starts one
+ *   pixel earlier and the left pixel is taken from the high word, so every
+ *   gather stays inside the input row (no scalar fallback on the last row).
+ *   Per-element arithmetic is the same as the generic path -> bit-identical.
+ *
+ * v0.4.0 (all bit-identical in output):
+ * - RGB block table 704 B -> 320 B per 16-pixel block (right indices derived
+ *   from a per-block step mask, gather offsets share storage with indices).
+ * - Lanes 1/2 u8 -> u32 widening via one zero-masked VPERMB.
+ * - Vertical pass: 64 outputs per iteration with one 64-byte store.
+ * - Row-cache stride never a multiple of 4 KB (no 4K aliasing).
+ * - set_opt_flags() exposes the two compute changes for A/B measurement.
  */
-
+#ifndef AVX512_BILINEAR_STANDALONE_TEST
 #include <torch/extension.h>
+#endif
 #include "avx512_resize_common.h"
-
 #include <array>
+#include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -26,8 +49,14 @@
 
 namespace {
 
-// 64-byte aligned vector allocator so hot lookup tables can use aligned
-// AVX-512 loads and each 16-lane block starts at a cache-line boundary.
+// Optimization switches for A/B measurement (both on by default).
+enum OptFlags : int {
+    OPT_SPREAD_VPERMB = 1,   // lanes 1/2 widening via zero-masked VPERMB (C=3 path)
+    OPT_VERTICAL_PACK64 = 2, // 64-wide vertical pass with one 64-byte store (all paths)
+    OPT_ALL = 3,
+};
+std::atomic<int> g_opt_flags{OPT_ALL};
+
 template <typename T, size_t Alignment = 64>
 struct AlignedAllocator {
     using value_type = T;
@@ -36,9 +65,7 @@ struct AlignedAllocator {
     template <typename U> struct rebind { using other = AlignedAllocator<U, Alignment>; };
     template <typename U> AlignedAllocator(const AlignedAllocator<U, Alignment>&) {}
     T* allocate(std::size_t n) {
-        void* ptr = ::operator new[](n * sizeof(T) + Alignment + sizeof(void*),
-                                     std::align_val_t{Alignment});
-        return static_cast<T*>(ptr);
+        return static_cast<T*>(::operator new[](n * sizeof(T), std::align_val_t{Alignment}));
     }
     void deallocate(T* ptr, std::size_t) noexcept {
         ::operator delete[](ptr, std::align_val_t{Alignment});
@@ -46,17 +73,9 @@ struct AlignedAllocator {
     template <typename U> bool operator==(const AlignedAllocator<U, Alignment>&) const { return true; }
     template <typename U> bool operator!=(const AlignedAllocator<U, Alignment>&) const { return false; }
 };
-
 template <typename T>
 using AlignedVec = std::vector<T, AlignedAllocator<T>>;
 
-// Per-thread two-row horizontal-interpolation cache. The buffer is allocated
-// once and reused across calls: OpenMP threads come from a pool, so after the
-// first call there is no allocation at all. aligned_alloc gives
-// uninitialized memory (no useless zero-fill; the horizontal pass overwrites
-// the whole row), the two rows live in one allocation at 64B stride and the
-// extra 64B gap guarantees the store/read address pair between cache0 and
-// cache1 is never exactly 4 KB apart, which avoids 4K-aliasing stalls.
 struct ThreadRowCache {
     float* base = nullptr;
     int64_t floats = 0;
@@ -82,7 +101,6 @@ AVX512_TARGET void bilinear_horizontal_row(
     const BilinearXLookup& lookup,
     bool gather_safe) {
     const __m512i byte_mask = _mm512_set1_epi32(0xFF);
-
     if (lookup.rgba_pixels) {
         alignas(64) float channel_values[4][16];
         alignas(64) uint32_t left_words[16], right_words[16];
@@ -105,10 +123,7 @@ AVX512_TARGET void bilinear_horizontal_row(
                 left_packed = _mm512_load_si512(left_words);
                 right_packed = _mm512_load_si512(right_words);
             }
-
             const __m512 weight_right = _mm512_load_ps(lookup.weight_right.data() + base);
-            // weight_left = 1 - weight_right computed in SIMD; bitwise identical
-            // to the scalar 1.0f - weight_right used to build the tables.
             const __m512 weight_left = _mm512_sub_ps(_mm512_set1_ps(1.0f), weight_right);
             for (int channel = 0; channel < 4; ++channel) {
                 const __m512i shift = _mm512_set1_epi32(channel * 8);
@@ -121,15 +136,25 @@ AVX512_TARGET void bilinear_horizontal_row(
                     _mm512_mul_ps(right, weight_right));
                 _mm512_store_ps(channel_values[channel], horizontal);
             }
-            for (int lane = 0; lane < count; ++lane) {
-                for (int channel = 0; channel < 4; ++channel) {
-                    output_row[(base + lane) * 4 + channel] = channel_values[channel][lane];
-                }
+            // RGBA interleave in registers: 4 x 16 planar floats -> 64 interleaved.
+            const __m512i pair_index = _mm512_setr_epi32(
+                0, 16, 0, 16, 1, 17, 1, 17, 2, 18, 2, 18, 3, 19, 3, 19);
+            const __m512 c0 = _mm512_load_ps(channel_values[0]);
+            const __m512 c1 = _mm512_load_ps(channel_values[1]);
+            const __m512 c2 = _mm512_load_ps(channel_values[2]);
+            const __m512 c3 = _mm512_load_ps(channel_values[3]);
+            const int64_t remaining = static_cast<int64_t>(count) * 4;
+            for (int chunk = 0; chunk < 4 && chunk * 16 < remaining; ++chunk) {
+                const __m512i idx = _mm512_add_epi32(pair_index, _mm512_set1_epi32(chunk * 4));
+                const __m512 rgba = _mm512_mask_blend_ps(
+                    0xCCCC, _mm512_permutex2var_ps(c0, idx, c1), _mm512_permutex2var_ps(c2, idx, c3));
+                const __mmask16 mask = static_cast<__mmask16>(_bzhi_u32(
+                    0xFFFFu, static_cast<unsigned>(std::min<int64_t>(16, remaining - chunk * 16))));
+                _mm512_mask_storeu_ps(output_row + base * 4 + chunk * 16, mask, rgba);
             }
         }
         return;
     }
-
     alignas(64) int32_t left_words[16], right_words[16];
     for (int64_t base = 0; base < row_work; base += 16) {
         const __m512i left_index = _mm512_load_si512(lookup.left_dword.data() + base);
@@ -140,8 +165,7 @@ AVX512_TARGET void bilinear_horizontal_row(
         __m512i right_packed;
         if (gather_safe) {
             left_packed = _mm512_i32gather_epi32(left_index, input_row, 4);
-            const __mmask16 right_crosses_word =
-                _mm512_cmpneq_epi32_mask(left_index, right_index);
+            const __mmask16 right_crosses_word = _mm512_cmpneq_epi32_mask(left_index, right_index);
             right_packed = _mm512_mask_i32gather_epi32(
                 left_packed, right_crosses_word, right_index, input_row, 4);
         } else {
@@ -155,7 +179,6 @@ AVX512_TARGET void bilinear_horizontal_row(
             left_shift = _mm512_setzero_si512();
             right_shift = _mm512_setzero_si512();
         }
-
         const __m512 left = _mm512_cvtepi32_ps(
             _mm512_and_si512(_mm512_srlv_epi32(left_packed, left_shift), byte_mask));
         const __m512 right = _mm512_cvtepi32_ps(
@@ -168,42 +191,130 @@ AVX512_TARGET void bilinear_horizontal_row(
         if (base + 16 <= row_work) {
             _mm512_store_ps(output_row + base, horizontal);
         } else {
-            alignas(64) float tail[16];
-            _mm512_store_ps(tail, horizontal);
-            const size_t count = static_cast<size_t>(row_work - base);
-            std::memcpy(output_row + base, tail, count * sizeof(float));
+            const __mmask16 mask = static_cast<__mmask16>(
+                _bzhi_u32(0xFFFFu, static_cast<unsigned>(row_work - base)));
+            _mm512_mask_store_ps(output_row + base, mask, horizontal);
         }
     }
 }
 
+// ============================================================================
+// NHWC C=2 pair-gather path (v0.4.1)
+// ============================================================================
+//
+// Per output pixel p: left source pixel l, right source pixel r in {l, l+1}.
+//  - r == l + 1: gather 4 bytes at 2*l -> [L0 L1 R0 R1]; left = low word.
+//  - r == l     (only at the clamped right edge, l = W_in-1 >= 3):
+//                gather 4 bytes at 2*(l-1) -> [x x L0 L1]; left = right = high word.
+// Every gather therefore ends at or before byte 2*W_in (the row end).
+struct C2Lookup {
+    int64_t blocks = 0;               // ceil(W_out / 16)
+    AlignedVec<int32_t> offset;       // [blocks*16] byte offset of the 4-byte window
+    AlignedVec<float> weight_right;   // [blocks*16] per output pixel
+    AlignedVec<uint16_t> edge;        // [blocks] bit i set -> lane i is a clamped-edge pixel
+};
+
+C2Lookup build_c2_lookup(const BilinearXLookup& lookup, int64_t width_in, int64_t width_out) {
+    C2Lookup lk;
+    lk.blocks = (width_out + 15) / 16;
+    const int64_t padded = lk.blocks * 16;
+    lk.offset.assign(static_cast<size_t>(padded), 0);
+    lk.weight_right.assign(static_cast<size_t>(padded), 0.0f);
+    lk.edge.assign(static_cast<size_t>(lk.blocks), 0);
+    for (int64_t p = 0; p < padded; ++p) {
+        const int64_t q = std::min(p, width_out - 1);   // pad with the last valid pixel
+        const int64_t left = lookup.left_byte[q * 2] / 2;
+        const int64_t right = lookup.right_byte[q * 2] / 2;
+        if (right == left + 1) {
+            lk.offset[p] = static_cast<int32_t>(left * 2);
+        } else if (right == left && left >= 1) {
+            lk.offset[p] = static_cast<int32_t>((left - 1) * 2);
+            lk.edge[p / 16] = static_cast<uint16_t>(lk.edge[p / 16] | (1u << (p % 16)));
+        } else {
+            throw std::logic_error("C=2 path: right pixel must be left or left + 1");
+        }
+        if (lk.offset[p] + 4 > width_in * 2) {
+            throw std::logic_error("C=2 path: gather window exceeds the input row");
+        }
+        // Both channels of a pixel share the same x weight.
+        if (std::bit_cast<uint32_t>(lookup.weight_right[q * 2]) !=
+            std::bit_cast<uint32_t>(lookup.weight_right[q * 2 + 1])) {
+            throw std::logic_error("C=2 path: channel weights differ");
+        }
+        lk.weight_right[p] = lookup.weight_right[q * 2];
+    }
+    return lk;
+}
+
+// Horizontal pass for one NHWC C=2 row: 16 output pixels (32 floats) per
+// iteration. Writes whole 32-float blocks; the row-cache stride covers them.
+AVX512_TARGET static void c2_horizontal_row(const uint8_t* row, float* output, const C2Lookup& lk) {
+    const __m512i byte_mask = _mm512_set1_epi32(0xFF);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    // interleave planar ch0 / ch1 (16 pixels each) -> [p0c0 p0c1 p1c0 p1c1 ...]
+    const __m512i lo_index = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    const __m512i hi_index = _mm512_add_epi32(lo_index, _mm512_set1_epi32(8));
+    const int32_t* offset = lk.offset.data();
+    const float* weights = lk.weight_right.data();
+    const uint16_t* edge = lk.edge.data();
+    for (int64_t block = 0; block < lk.blocks; ++block) {
+        const __m512i window = _mm512_i32gather_epi32(
+            _mm512_load_si512(offset + block * 16), row, 1);          // [L0 L1 R0 R1] per lane
+        const __m512i left_word = _mm512_mask_srli_epi32(
+            window, static_cast<__mmask16>(edge[block]), window, 16); // edge lanes: high word
+        const __m512 left0 = _mm512_cvtepi32_ps(_mm512_and_si512(left_word, byte_mask));
+        const __m512 left1 = _mm512_cvtepi32_ps(
+            _mm512_and_si512(_mm512_srli_epi32(left_word, 8), byte_mask));
+        const __m512 right0 = _mm512_cvtepi32_ps(
+            _mm512_and_si512(_mm512_srli_epi32(window, 16), byte_mask));
+        const __m512 right1 = _mm512_cvtepi32_ps(_mm512_srli_epi32(window, 24));
+        const __m512 wr = _mm512_load_ps(weights + block * 16);
+        const __m512 wl = _mm512_sub_ps(one, wr);
+        const __m512 h0 = _mm512_add_ps(_mm512_mul_ps(left0, wl), _mm512_mul_ps(right0, wr));
+        const __m512 h1 = _mm512_add_ps(_mm512_mul_ps(left1, wl), _mm512_mul_ps(right1, wr));
+        float* out = output + block * 32;
+        _mm512_store_ps(out, _mm512_permutex2var_ps(h0, lo_index, h1));
+        _mm512_store_ps(out + 16, _mm512_permutex2var_ps(h0, hi_index, h1));
+    }
+}
+
+// Vertical pass. Pack64 = true: 64 outputs per iteration, one 64-byte store.
+template <bool Pack64>
 AVX512_TARGET void bilinear_vertical_row(
     const float* row0,
     const float* row1,
     uint8_t* output,
-    int64_t output_offset,
     int64_t row_work,
     float weight_top,
     float weight_bottom) {
-    for (int64_t base = 0; base < row_work; base += 16) {
+    const __m512 wt = _mm512_set1_ps(weight_top);
+    const __m512 wb = _mm512_set1_ps(weight_bottom);
+    int64_t base = 0;
+    if constexpr (Pack64) {
+        for (; base + 64 <= row_work; base += 64) {
+            __m512 v[4];
+            for (int k = 0; k < 4; ++k) {
+                v[k] = _mm512_add_ps(
+                    _mm512_mul_ps(_mm512_load_ps(row0 + base + k * 16), wt),
+                    _mm512_mul_ps(_mm512_load_ps(row1 + base + k * 16), wb));
+            }
+            avx512_resize::store_u8x64(v[0], v[1], v[2], v[3], output + base);
+        }
+    }
+    for (; base < row_work; base += 16) {
         const int count = static_cast<int>(std::min<int64_t>(16, row_work - base));
-        const __mmask16 mask = count == 16
-            ? static_cast<__mmask16>(0xFFFF)
-            : static_cast<__mmask16>((uint32_t{1} << count) - 1);
+        const __mmask16 mask = static_cast<__mmask16>(_bzhi_u32(0xFFFFu, static_cast<unsigned>(count)));
         const __m512 top = _mm512_maskz_load_ps(mask, row0 + base);
         const __m512 bottom = _mm512_maskz_load_ps(mask, row1 + base);
-        const __m512 result = _mm512_add_ps(
-            _mm512_mul_ps(top, _mm512_set1_ps(weight_top)),
-            _mm512_mul_ps(bottom, _mm512_set1_ps(weight_bottom)));
-        avx512_resize::store_u8x16(result, output + output_offset + base, count);
+        const __m512 result = _mm512_add_ps(_mm512_mul_ps(top, wt), _mm512_mul_ps(bottom, wb));
+        avx512_resize::store_u8x16(result, output + base, count);
     }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-#define AVX512_VBMI_TARGET __attribute__((target("avx512f,avx512bw,avx512vl,avx512vbmi")))
-#else
-#define AVX512_VBMI_TARGET
-#endif
-
+// rgb_path selects the NHWC specialised paths:
+//   CACHED          : C=3 VBMI block path (with SPLIT8), C=2 pair-gather path
+//   CACHED_NOSPLIT  : as CACHED but without SPLIT8 (A/B only)
+//   LEGACY          : generic per-element gather path for every C
 enum RgbPath : int { RGB_PATH_LEGACY = 0, RGB_PATH_CACHED = 1, RGB_PATH_CACHED_NOSPLIT = 2 };
 enum RgbBlockMode : uint8_t {
     RGB_BLOCK_PERMB = 0,
@@ -212,44 +323,24 @@ enum RgbBlockMode : uint8_t {
     RGB_BLOCK_GATHER = 3
 };
 
-bool cpu_has_avx512vbmi() {
-#if defined(__GNUC__) || defined(__clang__)
-    __builtin_cpu_init();
-    return avx512_resize::has_avx512bw() && __builtin_cpu_supports("avx512vbmi");
-#else
-    return false;
-#endif
-}
-
-int parse_rgb_path(const std::string& path) {
-    if (path == "cached") return RGB_PATH_CACHED;
-    if (path == "cached_nosplit") return RGB_PATH_CACHED_NOSPLIT;
-    if (path == "legacy") return RGB_PATH_LEGACY;
-    throw std::invalid_argument("rgb_path must be 'cached', 'cached_nosplit', or 'legacy'");
-}
-
-// Per-block AoS record so the kernel touches one memory stream per block
-// instead of seven parallel arrays. Large arrays are laid out first so each
-// one starts on a cache-line boundary (struct is 64B aligned, total size is
-// a multiple of 64B). weight_left is not stored: it is computed as
-// 1 - weight_right in SIMD, which is bitwise identical to the scalar form
-// used when building the table.
+// Per-block hot data: 5 cache lines.
 struct alignas(64) RgbBlock {
-    uint8_t index_left[128];
-    uint8_t index_right[128];
-    int32_t gather_left[16];
-    int32_t gather_right[16];
-    // Padded to 64 floats (256B) so each block's weights start on a
-    // cache-line boundary; the tail is unused padding.
-    float weight_right[64];
-    // A default-constructed std::array<uint8_t, N> is zero-initialized here
-    // because we always value-initialize RgbBlock below.
+    union {
+        uint8_t index_left[128];
+        int32_t gather_left[16];
+    };
+    float weight_right[48];
+};
+static_assert(sizeof(RgbBlock) == 320, "RgbBlock must stay 5 cache lines");
+
+// Per-block metadata, 32 B (two blocks per cache line).
+struct alignas(32) RgbBlockMeta {
+    uint64_t step = 0;
+    int32_t window_byte[2] = {0, 0};
     uint8_t mode = RGB_BLOCK_GATHER;
     uint8_t window_two[2] = {0, 0};
-    int32_t window_byte[2] = {0, 0};
 };
-
-static_assert(sizeof(RgbBlock) % 64 == 0, "kept 64B so every block stays aligned");
+static_assert(sizeof(RgbBlockMeta) == 32, "two metadata records per cache line");
 
 struct RgbBlockLookup {
     int64_t blocks = 0;
@@ -257,6 +348,7 @@ struct RgbBlockLookup {
     int64_t row_work = 0;
     int64_t max_gather_end = 0;
     AlignedVec<RgbBlock> block;
+    AlignedVec<RgbBlockMeta> meta;
     int64_t count_permb = 0;
     int64_t count_permt2b = 0;
     int64_t count_split8 = 0;
@@ -272,8 +364,9 @@ RgbBlockLookup build_rgb_block_lookup(
     blocks.blocks = (width_out + 15) / 16;
     blocks.row_bytes = width_in * 3;
     blocks.row_work = width_out * 3;
-    blocks.block.assign(static_cast<size_t>(blocks.blocks), RgbBlock{});
-
+    blocks.block.resize(static_cast<size_t>(blocks.blocks));
+    blocks.meta.assign(static_cast<size_t>(blocks.blocks), RgbBlockMeta{});
+    std::memset(static_cast<void*>(blocks.block.data()), 0, blocks.block.size() * sizeof(RgbBlock));
     const auto left_pixel = [&](int64_t pixel) { return lookup.left_byte[pixel * 3] / 3; };
     const auto right_pixel = [&](int64_t pixel) { return lookup.right_byte[pixel * 3] / 3; };
     const auto window = [&](int64_t first, int count, int64_t& start, int64_t& end) {
@@ -285,12 +378,11 @@ RgbBlockLookup build_rgb_block_lookup(
         }
         return (end - start + 1) * 3;
     };
-
     for (int64_t block = 0; block < blocks.blocks; ++block) {
         RgbBlock& blk = blocks.block[static_cast<size_t>(block)];
+        RgbBlockMeta& meta = blocks.meta[static_cast<size_t>(block)];
         const int64_t first_pixel = block * 16;
-        const int pixel_count = static_cast<int>(
-            std::min<int64_t>(16, width_out - first_pixel));
+        const int pixel_count = static_cast<int>(std::min<int64_t>(16, width_out - first_pixel));
         int64_t start, end;
         const int64_t span = window(first_pixel, pixel_count, start, end);
         int64_t half_start[2] = {start, start};
@@ -299,156 +391,133 @@ RgbBlockLookup build_rgb_block_lookup(
         for (int half = 0; half < 2; ++half) {
             if (half_count[half] > 0) {
                 int64_t half_end;
-                half_span[half] = window(
-                    first_pixel + half * 8, half_count[half], half_start[half], half_end);
+                half_span[half] = window(first_pixel + half * 8, half_count[half], half_start[half], half_end);
             } else {
                 half_start[half] = half_start[0];
                 half_span[half] = half_span[0];
             }
         }
-
         uint8_t mode = RGB_BLOCK_GATHER;
         if (span <= 64) mode = RGB_BLOCK_PERMB;
         else if (span <= 128) mode = RGB_BLOCK_PERMT2B;
-        else if (allow_split8 && half_span[0] <= 128 && half_span[1] <= 128) {
-            mode = RGB_BLOCK_SPLIT8;
-        }
-        blk.mode = mode;
+        else if (allow_split8 && half_span[0] <= 128 && half_span[1] <= 128) mode = RGB_BLOCK_SPLIT8;
+        meta.mode = mode;
         if (mode == RGB_BLOCK_PERMB) ++blocks.count_permb;
         else if (mode == RGB_BLOCK_PERMT2B) ++blocks.count_permt2b;
         else if (mode == RGB_BLOCK_SPLIT8) ++blocks.count_split8;
         else ++blocks.count_gather;
-
         if (mode == RGB_BLOCK_SPLIT8) {
             for (int half = 0; half < 2; ++half) {
-                blk.window_byte[half] = static_cast<int32_t>(half_start[half] * 3);
-                blk.window_two[half] = half_span[half] > 64;
+                meta.window_byte[half] = static_cast<int32_t>(half_start[half] * 3);
+                meta.window_two[half] = half_span[half] > 64;
             }
         } else {
-            blk.window_byte[0] = static_cast<int32_t>(start * 3);
-            blk.window_two[0] = span > 64;
+            meta.window_byte[0] = static_cast<int32_t>(start * 3);
+            meta.window_two[0] = span > 64;
         }
-
+        uint64_t step = 0;
         for (int lane = 0; lane < 16; ++lane) {
             const int64_t pixel = first_pixel + std::min(lane, pixel_count - 1);
             const int64_t left = left_pixel(pixel);
             const int64_t right = right_pixel(pixel);
-            blk.gather_left[lane] = static_cast<int32_t>(left * 3);
-            blk.gather_right[lane] = static_cast<int32_t>(right * 3);
-            blocks.max_gather_end = std::max<int64_t>(
-                blocks.max_gather_end, std::max(left, right) * 3 + 4);
+            if (right - left != 0 && right - left != 1) {
+                throw std::logic_error("bilinear right pixel must be left or left + 1");
+            }
+            if (mode == RGB_BLOCK_GATHER) {
+                blk.gather_left[lane] = static_cast<int32_t>(left * 3);
+                if (right != left) step |= uint64_t{1} << lane;
+            }
+            blocks.max_gather_end = std::max<int64_t>(blocks.max_gather_end, std::max(left, right) * 3 + 4);
         }
-
         for (int byte = 0; byte < 3 * pixel_count; ++byte) {
             const int64_t pixel = first_pixel + byte / 3;
             const int channel = byte % 3;
-            int64_t left_base = start;
-            int64_t right_base = start;
-            if (mode == RGB_BLOCK_SPLIT8) {
-                const int half = byte / 24;
-                left_base = right_base = half_start[half];
-            }
-            const int half = mode == RGB_BLOCK_SPLIT8 ? byte / 24 : 0;
-            const size_t index = static_cast<size_t>(half) * 64 + byte;
             if (mode != RGB_BLOCK_GATHER) {
-                blk.index_left[index] = static_cast<uint8_t>(
-                    (left_pixel(pixel) - left_base) * 3 + channel);
-                blk.index_right[index] = static_cast<uint8_t>(
-                    (right_pixel(pixel) - right_base) * 3 + channel);
+                const int half = mode == RGB_BLOCK_SPLIT8 ? byte / 24 : 0;
+                const int64_t base = mode == RGB_BLOCK_SPLIT8 ? half_start[half] : start;
+                blk.index_left[static_cast<size_t>(half) * 64 + byte] =
+                    static_cast<uint8_t>((left_pixel(pixel) - base) * 3 + channel);
+                if (right_pixel(pixel) != left_pixel(pixel)) step |= uint64_t{1} << byte;
             }
-            blk.weight_right[static_cast<size_t>(byte)] =
-                lookup.weight_right[pixel * 3 + channel];
+            blk.weight_right[byte] = lookup.weight_right[pixel * 3 + channel];
         }
+        meta.step = step;
     }
     return blocks;
 }
 
 AVX512_VBMI_TARGET static inline void rgb_load_window(
-    const uint8_t* row,
-    int64_t row_bytes,
-    int64_t start,
-    bool load_second,
-    __m512i& first,
-    __m512i& second) {
+    const uint8_t* row, int64_t row_bytes, int64_t start, bool load_second,
+    __m512i& first, __m512i& second) {
     const int64_t available = row_bytes - start;
-    const __mmask64 first_mask = available >= 64
-        ? ~__mmask64{0}
-        : ((__mmask64{1} << available) - 1);
+    const __mmask64 first_mask = available >= 64 ? ~__mmask64{0} : _bzhi_u64(~uint64_t{0}, available);
     first = _mm512_maskz_loadu_epi8(first_mask, row + start);
     second = _mm512_setzero_si512();
     if (load_second && available > 64) {
         const int64_t second_available = available - 64;
         const __mmask64 second_mask = second_available >= 64
-            ? ~__mmask64{0}
-            : ((__mmask64{1} << second_available) - 1);
+            ? ~__mmask64{0} : _bzhi_u64(~uint64_t{0}, second_available);
         second = _mm512_maskz_loadu_epi8(second_mask, row + start + 64);
     }
 }
 
+// Produce 48 interleaved left bytes and 48 right bytes (bytes 48..63 unused).
 AVX512_VBMI_TARGET static inline void rgb_load_block(
-    const uint8_t* row,
-    const RgbBlockLookup& blocks,
-    const RgbBlock& blk,
-    bool gather_safe,
-    __m512i& left,
-    __m512i& right) {
-    const uint8_t mode = blk.mode;
-    const uint8_t* index_left = blk.index_left;
-    const uint8_t* index_right = blk.index_right;
-
+    const uint8_t* row, const RgbBlockLookup& blocks, const RgbBlock& blk,
+    const RgbBlockMeta& meta, bool gather_safe, __m512i& left, __m512i& right) {
+    const uint8_t mode = meta.mode;
+    const __m512i three = _mm512_set1_epi8(3);
+    const __mmask64 step = meta.step;
     if (mode == RGB_BLOCK_PERMB || mode == RGB_BLOCK_PERMT2B) {
         __m512i first, second;
-        rgb_load_window(row, blocks.row_bytes, blk.window_byte[0],
-                        mode == RGB_BLOCK_PERMT2B, first, second);
+        rgb_load_window(row, blocks.row_bytes, meta.window_byte[0], mode == RGB_BLOCK_PERMT2B, first, second);
+        const __m512i il = _mm512_load_si512(blk.index_left);
+        const __m512i ir = _mm512_mask_add_epi8(il, step, il, three);
         if (mode == RGB_BLOCK_PERMB) {
-            left = _mm512_permutexvar_epi8(_mm512_load_si512(index_left), first);
-            right = _mm512_permutexvar_epi8(_mm512_load_si512(index_right), first);
+            left = _mm512_permutexvar_epi8(il, first);
+            right = _mm512_permutexvar_epi8(ir, first);
         } else {
-            left = _mm512_permutex2var_epi8(first, _mm512_load_si512(index_left), second);
-            right = _mm512_permutex2var_epi8(first, _mm512_load_si512(index_right), second);
+            left = _mm512_permutex2var_epi8(first, il, second);
+            right = _mm512_permutex2var_epi8(first, ir, second);
         }
         return;
     }
-
     if (mode == RGB_BLOCK_SPLIT8) {
         constexpr __mmask64 first_half = (__mmask64{1} << 24) - 1;
         constexpr __mmask64 second_half = ((__mmask64{1} << 48) - 1) & ~first_half;
         __m512i a0, a1, b0, b1;
-        rgb_load_window(row, blocks.row_bytes, blk.window_byte[0],
-                        blk.window_two[0], a0, a1);
-        rgb_load_window(row, blocks.row_bytes, blk.window_byte[1],
-                        blk.window_two[1], b0, b1);
+        rgb_load_window(row, blocks.row_bytes, meta.window_byte[0], meta.window_two[0], a0, a1);
+        rgb_load_window(row, blocks.row_bytes, meta.window_byte[1], meta.window_two[1], b0, b1);
+        const __m512i il0 = _mm512_load_si512(blk.index_left);
+        const __m512i il1 = _mm512_load_si512(blk.index_left + 64);
+        const __m512i ir0 = _mm512_mask_add_epi8(il0, step, il0, three);
+        const __m512i ir1 = _mm512_mask_add_epi8(il1, step, il1, three);
         left = _mm512_or_si512(
-            _mm512_maskz_permutex2var_epi8(
-                first_half, a0, _mm512_load_si512(index_left), a1),
-            _mm512_maskz_permutex2var_epi8(
-                second_half, b0, _mm512_load_si512(index_left + 64), b1));
+            _mm512_maskz_permutex2var_epi8(first_half, a0, il0, a1),
+            _mm512_maskz_permutex2var_epi8(second_half, b0, il1, b1));
         right = _mm512_or_si512(
-            _mm512_maskz_permutex2var_epi8(
-                first_half, a0, _mm512_load_si512(index_right), a1),
-            _mm512_maskz_permutex2var_epi8(
-                second_half, b0, _mm512_load_si512(index_right + 64), b1));
+            _mm512_maskz_permutex2var_epi8(first_half, a0, ir0, a1),
+            _mm512_maskz_permutex2var_epi8(second_half, b0, ir1, b1));
         return;
     }
-
     const __m512i compact = _mm512_set_epi8(
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         62, 61, 60, 58, 57, 56, 54, 53, 52, 50, 49, 48, 46, 45, 44, 42,
         41, 40, 38, 37, 36, 34, 33, 32, 30, 29, 28, 26, 25, 24, 22, 21,
         20, 18, 17, 16, 14, 13, 12, 10, 9, 8, 6, 5, 4, 2, 1, 0);
+    const __mmask16 step16 = static_cast<__mmask16>(meta.step);
     __m512i gathered_left, gathered_right;
     if (gather_safe) {
         const __m512i left_offsets = _mm512_load_si512(blk.gather_left);
-        const __m512i right_offsets = _mm512_load_si512(blk.gather_right);
+        const __m512i right_offsets = _mm512_mask_add_epi32(
+            left_offsets, step16, left_offsets, _mm512_set1_epi32(3));
         gathered_left = _mm512_i32gather_epi32(left_offsets, row, 1);
-        const __mmask16 different = _mm512_cmpneq_epi32_mask(left_offsets, right_offsets);
-        gathered_right = _mm512_mask_i32gather_epi32(
-            gathered_left, different, right_offsets, row, 1);
+        gathered_right = _mm512_mask_i32gather_epi32(gathered_left, step16, right_offsets, row, 1);
     } else {
         alignas(64) uint8_t left_bytes[64] = {}, right_bytes[64] = {};
         for (int lane = 0; lane < 16; ++lane) {
             const int32_t left_offset = blk.gather_left[lane];
-            const int32_t right_offset = blk.gather_right[lane];
+            const int32_t right_offset = left_offset + (((step16 >> lane) & 1) ? 3 : 0);
             for (int channel = 0; channel < 3; ++channel) {
                 left_bytes[lane * 4 + channel] = row[left_offset + channel];
                 right_bytes[lane * 4 + channel] = row[right_offset + channel];
@@ -461,57 +530,49 @@ AVX512_VBMI_TARGET static inline void rgb_load_block(
     right = _mm512_permutexvar_epi8(compact, gathered_right);
 }
 
-template <int Lane>
-AVX512_VBMI_TARGET static inline __m512 rgb_horizontal16(
-    __m512i left,
-    __m512i right,
-    const float* weight_right) {
-    const __m512 left_pixels = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(
-        _mm512_extracti32x4_epi32(left, Lane)));
-    const __m512 right_pixels = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(
-        _mm512_extracti32x4_epi32(right, Lane)));
-    const __m512 wr = _mm512_load_ps(weight_right + Lane * 16);
-    return _mm512_add_ps(
-        _mm512_mul_ps(left_pixels, _mm512_sub_ps(_mm512_set1_ps(1.0f), wr)),
-        _mm512_mul_ps(right_pixels, wr));
-}
-
-AVX512_VBMI_TARGET static void rgb_horizontal_row_v7(
-    const uint8_t* row,
-    float* output,
-    const RgbBlockLookup& blocks,
-    bool gather_safe) {
-    for (int64_t block = 0; block < blocks.blocks; ++block) {
-        const RgbBlock& blk = blocks.block[static_cast<size_t>(block)];
-        // Prefetch the next block's window while processing the current one.
-        if (block + 1 < blocks.blocks) {
-            _mm_prefetch(reinterpret_cast<const char*>(
-                row + blocks.block[static_cast<size_t>(block + 1)].window_byte[0]),
-                _MM_HINT_T0);
-        }
-        __m512i left, right;
-        rgb_load_block(row, blocks, blk, gather_safe, left, right);
-        const __m512 values[3] = {
-            rgb_horizontal16<0>(left, right, blk.weight_right),
-            rgb_horizontal16<1>(left, right, blk.weight_right),
-            rgb_horizontal16<2>(left, right, blk.weight_right)};
-        const int64_t output_base = block * 48;
-        const int64_t remaining = blocks.row_work - output_base;
-        for (int lane = 0; lane < 3; ++lane) {
-            const int64_t count = std::min<int64_t>(16, remaining - lane * 16);
-            if (count <= 0) break;
-            const __mmask16 mask = count == 16
-                ? static_cast<__mmask16>(0xFFFF)
-                : static_cast<__mmask16>((uint32_t{1} << count) - 1);
-            _mm512_mask_storeu_ps(output + output_base + lane * 16, mask, values[lane]);
-        }
+// Widen bytes [16*Lane, 16*Lane+16) of v to 16 floats.
+template <int Lane, bool Spread>
+AVX512_VBMI_TARGET static inline __m512 rgb_widen16(__m512i v) {
+    if constexpr (Lane == 0) {
+        return _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm512_castsi512_si128(v)));
+    } else if constexpr (Spread) {
+        const __m512i spread = _mm512_add_epi32(
+            _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+            _mm512_set1_epi32(16 * Lane));
+        return _mm512_cvtepi32_ps(
+            _mm512_maskz_permutexvar_epi8(__mmask64{0x1111111111111111ULL}, spread, v));
+    } else {
+        return _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32(v, Lane)));
     }
 }
 
-// Identifies everything that shapes the precomputed lookup tables. The
-// scales are compared by their exact double bit patterns because they may
-// come from user-supplied scales_h/scales_w: the same spatial size can map
-// to different scales and therefore different tables.
+template <int Lane, bool Spread>
+AVX512_VBMI_TARGET static inline __m512 rgb_horizontal16(
+    __m512i left, __m512i right, const float* weight_right) {
+    const __m512 wr = _mm512_load_ps(weight_right + Lane * 16);
+    return _mm512_add_ps(
+        _mm512_mul_ps(rgb_widen16<Lane, Spread>(left), _mm512_sub_ps(_mm512_set1_ps(1.0f), wr)),
+        _mm512_mul_ps(rgb_widen16<Lane, Spread>(right), wr));
+}
+
+template <bool Spread>
+AVX512_VBMI_TARGET static void rgb_horizontal_row(
+    const uint8_t* row, float* output, const RgbBlockLookup& blocks, bool gather_safe) {
+    const RgbBlock* blk = blocks.block.data();
+    const RgbBlockMeta* meta = blocks.meta.data();
+    for (int64_t block = 0; block < blocks.blocks; ++block) {
+        if (block + 1 < blocks.blocks) {
+            _mm_prefetch(reinterpret_cast<const char*>(row + meta[block + 1].window_byte[0]), _MM_HINT_T0);
+        }
+        __m512i left, right;
+        rgb_load_block(row, blocks, blk[block], meta[block], gather_safe, left, right);
+        float* out = output + block * 48;
+        _mm512_store_ps(out, rgb_horizontal16<0, Spread>(left, right, blk[block].weight_right));
+        _mm512_store_ps(out + 16, rgb_horizontal16<1, Spread>(left, right, blk[block].weight_right));
+        _mm512_store_ps(out + 32, rgb_horizontal16<2, Spread>(left, right, blk[block].weight_right));
+    }
+}
+
 struct ResizeKey {
     int64_t channels = 0;
     int64_t h_in = 0;
@@ -523,7 +584,6 @@ struct ResizeKey {
     uint8_t channels_last = 0;
     uint8_t align_corners = 0;
     uint8_t rgb_path = 0;
-
     bool operator==(const ResizeKey& other) const {
         return channels == other.channels && h_in == other.h_in &&
                w_in == other.w_in && h_out == other.h_out &&
@@ -535,44 +595,43 @@ struct ResizeKey {
     }
 };
 
-// Immutable precomputation for one resize configuration. Held behind
-// shared_ptr<const> so worker threads only ever read it. Batch count N is
-// deliberately excluded: per-row metadata covers a single image (H_out rows)
-// and the batch offset is a multiply-add at run time, so the plan size is
-// independent of N and changing batch sizes still hit the cache.
 struct ResizePlan {
     ResizeKey key;
     int64_t channels = 0;
     int64_t h_out = 0;
     int64_t row_work = 0;
+    int64_t row_stride = 0;       // floats between cache0 and cache1
     int64_t plane_in_bytes = 0;
     int64_t plane_out_work = 0;
     bool channels_last = false;
-    bool use_cached_rgb = false;
+    bool use_cached_rgb = false;  // NHWC C=3 VBMI block path
+    bool use_c2 = false;          // NHWC C=2 pair-gather path
     BilinearXLookup x_lookup;
     RgbBlockLookup rgb_lookup;
-    // Single-image per-output-row metadata (H_out entries). Input offsets are
-    // byte offsets within one input stream's plane; the stream (batch, or
-    // batch*channels + plane for NCHW) contributes stream * plane_in_bytes.
+    C2Lookup c2_lookup;
     std::vector<int64_t> top_off;
     std::vector<int64_t> bottom_off;
     std::vector<float> weight_top;
     std::vector<float> weight_bottom;
 };
 
+// Floats between the two cached rows. Covers `cols` (whole blocks written by
+// the specialised horizontal passes), is a multiple of 16 floats (64 B), and is
+// never a multiple of 1024 floats (4 KB), so cache0/cache1 never 4K-alias.
+int64_t compute_row_stride(int64_t cols) {
+    int64_t stride = (cols + 15) / 16 * 16 + 16;
+    if (stride % 1024 == 0) stride += 16;
+    return stride;
+}
+
 ResizePlan build_resize_plan(
-    const ResizeKey& key,
-    int64_t height_in,
-    int64_t width_in,
-    double scale_h,
-    double scale_w) {
+    const ResizeKey& key, int64_t height_in, int64_t width_in, double scale_h, double scale_w) {
     const int64_t channels = key.channels;
     const int64_t height_out = key.h_out;
     const int64_t width_out = key.w_out;
     const bool channels_last = key.channels_last != 0;
     const bool align_corners = key.align_corners != 0;
     const int rgb_path = key.rgb_path;
-
     ResizePlan plan;
     plan.key = key;
     plan.channels = channels;
@@ -583,27 +642,19 @@ ResizePlan build_resize_plan(
     const int64_t lookup_work = rgba_pixels ? width_out : plan.row_work;
     const int64_t padded_work = ((lookup_work + 15) / 16) * 16;
     plan.x_lookup = BilinearXLookup{
-        std::vector<int64_t>(padded_work),
-        std::vector<int64_t>(padded_work),
-        AlignedVec<int32_t>(padded_work),
-        AlignedVec<int32_t>(padded_work),
-        AlignedVec<int32_t>(padded_work),
-        AlignedVec<int32_t>(padded_work),
-        AlignedVec<float>(padded_work),
-        0,
-        rgba_pixels};
-
+        std::vector<int64_t>(padded_work), std::vector<int64_t>(padded_work),
+        AlignedVec<int32_t>(padded_work), AlignedVec<int32_t>(padded_work),
+        AlignedVec<int32_t>(padded_work), AlignedVec<int32_t>(padded_work),
+        AlignedVec<float>(padded_work), 0, rgba_pixels};
     for (int64_t work = 0; work < padded_work; ++work) {
         const int64_t valid_work = std::min(work, lookup_work - 1);
-        const int64_t x = rgba_pixels ? valid_work
-            : (channels_last ? valid_work / channels : valid_work);
+        const int64_t x = rgba_pixels ? valid_work : (channels_last ? valid_work / channels : valid_work);
         const int64_t channel = channels_last && !rgba_pixels ? valid_work % channels : 0;
         const double source = align_corners
             ? static_cast<double>(x) * scale_w
             : std::max((static_cast<double>(x) + 0.5) * scale_w - 0.5, 0.0);
         const double floor_source = std::floor(source);
-        const int64_t left = std::clamp(
-            static_cast<int64_t>(floor_source), int64_t{0}, width_in - 1);
+        const int64_t left = std::clamp(static_cast<int64_t>(floor_source), int64_t{0}, width_in - 1);
         const int64_t right = std::min(left + 1, width_in - 1);
         const int64_t left_byte = channels_last ? left * channels + channel : left;
         const int64_t right_byte = channels_last ? right * channels + channel : right;
@@ -615,19 +666,24 @@ ResizePlan build_resize_plan(
         plan.x_lookup.left_shift[work] = static_cast<int32_t>((left_byte % 4) * 8);
         plan.x_lookup.right_shift[work] = static_cast<int32_t>((right_byte % 4) * 8);
         plan.x_lookup.weight_right[work] = weight_right;
-        const int64_t gather_end =
-            static_cast<int64_t>(std::max(plan.x_lookup.left_dword[work], plan.x_lookup.right_dword[work])) * 4 + 4;
+        const int64_t gather_end = static_cast<int64_t>(
+            std::max(plan.x_lookup.left_dword[work], plan.x_lookup.right_dword[work])) * 4 + 4;
         plan.x_lookup.max_gather_end = std::max(plan.x_lookup.max_gather_end, gather_end);
     }
-
-    const bool use_cached_rgb = channels_last && channels == 3 &&
-        rgb_path != RGB_PATH_LEGACY && cpu_has_avx512vbmi();
-    plan.use_cached_rgb = use_cached_rgb;
-    if (use_cached_rgb) {
+    plan.use_cached_rgb = channels_last && channels == 3 &&
+        rgb_path != RGB_PATH_LEGACY && avx512_resize::has_avx512vbmi();
+    plan.use_c2 = channels_last && channels == 2 && rgb_path != RGB_PATH_LEGACY;
+    int64_t cols = plan.row_work;
+    if (plan.use_cached_rgb) {
         plan.rgb_lookup = build_rgb_block_lookup(
             plan.x_lookup, width_in, width_out, rgb_path != RGB_PATH_CACHED_NOSPLIT);
+        cols = std::max(cols, plan.rgb_lookup.blocks * 48);
     }
-
+    if (plan.use_c2) {
+        plan.c2_lookup = build_c2_lookup(plan.x_lookup, width_in, width_out);
+        cols = std::max(cols, plan.c2_lookup.blocks * 32);
+    }
+    plan.row_stride = compute_row_stride(cols);
     const int64_t input_row_bytes = width_in * (channels_last ? channels : 1);
     plan.plane_in_bytes = height_in * input_row_bytes;
     plan.plane_out_work = height_out * plan.row_work;
@@ -635,14 +691,12 @@ ResizePlan build_resize_plan(
     plan.bottom_off.resize(static_cast<size_t>(height_out));
     plan.weight_top.resize(static_cast<size_t>(height_out));
     plan.weight_bottom.resize(static_cast<size_t>(height_out));
-
     for (int64_t y = 0; y < height_out; ++y) {
         const double source = align_corners
             ? static_cast<double>(y) * scale_h
             : std::max((static_cast<double>(y) + 0.5) * scale_h - 0.5, 0.0);
         const double floor_source = std::floor(source);
-        const int64_t top = std::clamp(
-            static_cast<int64_t>(floor_source), int64_t{0}, height_in - 1);
+        const int64_t top = std::clamp(static_cast<int64_t>(floor_source), int64_t{0}, height_in - 1);
         const int64_t bottom = std::min(top + 1, height_in - 1);
         const float bottom_weight = static_cast<float>(source - floor_source);
         plan.top_off[y] = top * input_row_bytes;
@@ -653,59 +707,35 @@ ResizePlan build_resize_plan(
     return plan;
 }
 
-// Thread-local small MRU cache of plans. Real pipelines almost always resize
-// at a fixed set of sizes, so after the first call per size the plan is
-// reused with no rebuilding at all. Each Python-facing thread has its own
-// cache, so no locking is needed; the same size may be planned once per
-// thread, which is exactly the trade-off we want. The plan is fetched or
-// built outside the omp parallel region and handed to workers read-only.
 std::shared_ptr<const ResizePlan> get_resize_plan(
-    const ResizeKey& key,
-    int64_t height_in,
-    int64_t width_in,
-    double scale_h,
-    double scale_w) {
+    const ResizeKey& key, int64_t height_in, int64_t width_in, double scale_h, double scale_w) {
     constexpr size_t kLruSize = 8;
     static thread_local std::array<std::shared_ptr<const ResizePlan>, kLruSize> lru{};
     size_t hit = kLruSize;
     for (size_t i = 0; i < kLruSize; ++i) {
-        if (lru[i] && lru[i]->key == key) {
-            hit = i;
-            break;
-        }
+        if (lru[i] && lru[i]->key == key) { hit = i; break; }
     }
     if (hit != 0) {
         std::shared_ptr<const ResizePlan> plan = hit < kLruSize
             ? lru[hit]
-            : std::make_shared<const ResizePlan>(build_resize_plan(
-                key, height_in, width_in, scale_h, scale_w));
-        for (size_t i = std::min(hit, kLruSize - 1); i > 0; --i) {
-            lru[i] = std::move(lru[i - 1]);
-        }
+            : std::make_shared<const ResizePlan>(build_resize_plan(key, height_in, width_in, scale_h, scale_w));
+        for (size_t i = std::min(hit, kLruSize - 1); i > 0; --i) lru[i] = std::move(lru[i - 1]);
         lru[0] = std::move(plan);
     }
     return lru[0];
 }
 
-void bilinear_resize_kernel(
-    const ResizePlan& plan,
-    const uint8_t* input,
-    uint8_t* output,
-    int64_t batches,
-    bool channels_last) {
+template <bool Spread, bool Pack64>
+void bilinear_resize_kernel_impl(
+    const ResizePlan& plan, const uint8_t* input, uint8_t* output, int64_t batches, bool channels_last) {
     const int64_t row_work = plan.row_work;
     const int64_t height_out = plan.h_out;
-    // Output rows are enumerated as stream * H_out + y, where a stream is one
-    // image for channels-last and one (batch, channel) plane for NCHW.
-    const int64_t stream_count =
-        channels_last ? batches : batches * plan.channels;
+    const int64_t stream_count = channels_last ? batches : batches * plan.channels;
     const int64_t row_count = stream_count * height_out;
     const int64_t total_input_bytes = stream_count * plan.plane_in_bytes;
-    // gather_safe depends on the tensor's total size (which includes N), so
-    // it stays a per-row runtime comparison and never enters the plan.
     const int64_t max_gather_end = plan.use_cached_rgb
-        ? plan.rgb_lookup.max_gather_end
-        : plan.x_lookup.max_gather_end;
+        ? plan.rgb_lookup.max_gather_end : plan.x_lookup.max_gather_end;
+    const int64_t row_stride = plan.row_stride;
 
     #pragma omp parallel if (row_count > 8)
     {
@@ -713,10 +743,7 @@ void bilinear_resize_kernel(
         const int thread_count = omp_get_num_threads();
         const int64_t begin = row_count * thread_id / thread_count;
         const int64_t end = row_count * (thread_id + 1) / thread_count;
-        // Row stride rounded up to 16 floats (one cache line) plus one extra
-        // line so cache0/cache1 address differences are never multiples of 4 KB.
         static thread_local ThreadRowCache row_cache;
-        const int64_t row_stride = (row_work + 15) / 16 * 16 + 16;
         const int64_t needed_floats = row_stride * 2;
         if (row_cache.floats < needed_floats) {
             float* fresh = static_cast<float*>(std::aligned_alloc(
@@ -728,80 +755,62 @@ void bilinear_resize_kernel(
         }
         float* const cache0 = row_cache.base;
         float* const cache1 = row_cache.base + row_stride;
-        // Each call must invalidate cached content: the keys hold byte offsets
-        // into the input tensor, not pointers, so a reused buffer from a
-        // previous resize must not look like a hit.
         int64_t cache_key0 = -1;
         int64_t cache_key1 = -1;
-
-        auto ensure_cached_row = [&](int64_t input_offset, int64_t preserve_key,
-                                     bool gather_safe) {
+        auto ensure_row = [&](int64_t input_offset, int64_t preserve_key, bool gather_safe) {
             if (cache_key0 == input_offset) return 0;
             if (cache_key1 == input_offset) return 1;
             const int slot = cache_key0 != preserve_key ? 0 : 1;
             float* cache = slot == 0 ? cache0 : cache1;
-            bilinear_horizontal_row(
-                input + input_offset, cache, row_work, plan.x_lookup, gather_safe);
+            if (plan.use_cached_rgb) {
+                rgb_horizontal_row<Spread>(input + input_offset, cache, plan.rgb_lookup, gather_safe);
+            } else if (plan.use_c2) {
+                // every C=2 gather stays inside its row: no gather_safe needed
+                c2_horizontal_row(input + input_offset, cache, plan.c2_lookup);
+            } else {
+                bilinear_horizontal_row(input + input_offset, cache, row_work, plan.x_lookup, gather_safe);
+            }
             if (slot == 0) cache_key0 = input_offset;
             else cache_key1 = input_offset;
             return slot;
         };
-
-        if (plan.use_cached_rgb) {
-            auto ensure_rgb_row = [&](int64_t input_offset, int64_t preserve_key,
-                                      bool gather_safe) {
-                if (cache_key0 == input_offset) return 0;
-                if (cache_key1 == input_offset) return 1;
-                const int slot = cache_key0 != preserve_key ? 0 : 1;
-                float* cache = slot == 0 ? cache0 : cache1;
-                rgb_horizontal_row_v7(
-                    input + input_offset, cache, plan.rgb_lookup, gather_safe);
-                if (slot == 0) cache_key0 = input_offset;
-                else cache_key1 = input_offset;
-                return slot;
-            };
-
-            for (int64_t row = begin; row < end; ++row) {
-                const int64_t stream = row / height_out;
-                const int64_t y = row - stream * height_out;
-                const int64_t in0 = stream * plan.plane_in_bytes + plan.top_off[y];
-                const int64_t in1 = stream * plan.plane_in_bytes + plan.bottom_off[y];
-                const int64_t out = stream * plan.plane_out_work + y * row_work;
-                const bool same_row = in0 == in1;
-                const int slot_top = ensure_rgb_row(
-                    in0, in1, in0 + max_gather_end <= total_input_bytes);
-                const int slot_bottom = same_row
-                    ? slot_top
-                    : ensure_rgb_row(in1, in0,
-                        in1 + max_gather_end <= total_input_bytes);
-                const float* top = slot_top == 0 ? cache0 : cache1;
-                const float* bottom = slot_bottom == 0 ? cache0 : cache1;
-                bilinear_vertical_row(
-                    top, bottom, output, out, row_work,
-                    plan.weight_top[y], plan.weight_bottom[y]);
-            }
-        } else {
-            for (int64_t row = begin; row < end; ++row) {
-                const int64_t stream = row / height_out;
-                const int64_t y = row - stream * height_out;
-                const int64_t in0 = stream * plan.plane_in_bytes + plan.top_off[y];
-                const int64_t in1 = stream * plan.plane_in_bytes + plan.bottom_off[y];
-                const int64_t out = stream * plan.plane_out_work + y * row_work;
-                const int slot0 = ensure_cached_row(
-                    in0, in1, in0 + max_gather_end <= total_input_bytes);
-                const int slot1 = ensure_cached_row(
-                    in1, in0, in1 + max_gather_end <= total_input_bytes);
-                const float* top = slot0 == 0 ? cache0 : cache1;
-                const float* bottom = slot1 == 0 ? cache0 : cache1;
-                bilinear_vertical_row(
-                    top, bottom, output, out, row_work,
-                    plan.weight_top[y], plan.weight_bottom[y]);
-            }
+        for (int64_t row = begin; row < end; ++row) {
+            const int64_t stream = row / height_out;
+            const int64_t y = row - stream * height_out;
+            const int64_t in0 = stream * plan.plane_in_bytes + plan.top_off[y];
+            const int64_t in1 = stream * plan.plane_in_bytes + plan.bottom_off[y];
+            const int64_t out = stream * plan.plane_out_work + y * row_work;
+            const int slot_top = ensure_row(in0, in1, in0 + max_gather_end <= total_input_bytes);
+            const int slot_bottom = in0 == in1
+                ? slot_top
+                : ensure_row(in1, in0, in1 + max_gather_end <= total_input_bytes);
+            bilinear_vertical_row<Pack64>(
+                slot_top == 0 ? cache0 : cache1, slot_bottom == 0 ? cache0 : cache1,
+                output + out, row_work, plan.weight_top[y], plan.weight_bottom[y]);
         }
     }
 }
 
-// Main AVX512BW resize function
+void bilinear_resize_kernel(
+    const ResizePlan& plan, const uint8_t* input, uint8_t* output, int64_t batches, bool channels_last) {
+    const int flags = g_opt_flags.load(std::memory_order_relaxed);
+    const bool spread = (flags & OPT_SPREAD_VPERMB) != 0;
+    const bool pack = (flags & OPT_VERTICAL_PACK64) != 0;
+    if (spread && pack) bilinear_resize_kernel_impl<true, true>(plan, input, output, batches, channels_last);
+    else if (spread) bilinear_resize_kernel_impl<true, false>(plan, input, output, batches, channels_last);
+    else if (pack) bilinear_resize_kernel_impl<false, true>(plan, input, output, batches, channels_last);
+    else bilinear_resize_kernel_impl<false, false>(plan, input, output, batches, channels_last);
+}
+
+#ifndef AVX512_BILINEAR_STANDALONE_TEST
+
+int parse_rgb_path(const std::string& path) {
+    if (path == "cached") return RGB_PATH_CACHED;
+    if (path == "cached_nosplit") return RGB_PATH_CACHED_NOSPLIT;
+    if (path == "legacy") return RGB_PATH_LEGACY;
+    throw std::invalid_argument("rgb_path must be 'cached', 'cached_nosplit', or 'legacy'");
+}
+
 torch::Tensor avx512_bilinear_resize(
     const torch::Tensor& input,
     torch::IntArrayRef output_size,
@@ -809,20 +818,15 @@ torch::Tensor avx512_bilinear_resize(
     std::optional<double> scales_h,
     std::optional<double> scales_w,
     int rgb_path) {
-
-    // Check if AVX512BW is available
     if (!avx512_resize::has_avx512bw()) {
         throw std::runtime_error(
             "AVX512BW is not available on this CPU or OS. "
             "This extension requires AVX-512BW hardware support and OS support for AVX-512 state saving. "
             "Falling back to PyTorch's default implementation.");
     }
-
-    // Validate input
     TORCH_CHECK(input.dim() == 4, "Input tensor must be 4D (NCHW or NHWC)");
     TORCH_CHECK(input.dtype() == torch::kByte, "Input tensor must be uint8");
     TORCH_CHECK(output_size.size() == 2, "Output size must be 2D (H, W)");
-
     int64_t N = input.size(0);
     int64_t C = input.size(1);
     int64_t H_in = input.size(2);
@@ -831,31 +835,23 @@ torch::Tensor avx512_bilinear_resize(
     int64_t W_out = output_size[1];
     TORCH_CHECK(H_in > 0 && W_in > 0 && H_out > 0 && W_out > 0,
                 "Input and output spatial dimensions must be positive");
-
-    // Check if both axes are being resized
     bool both_axes = (H_in != H_out) && (W_in != W_out);
     if (!both_axes) {
         throw std::runtime_error(
             "AVX512BW optimization requires both spatial axes to be resized. "
             "Falling back to PyTorch's default implementation.");
     }
-
-    // Check channel count
     if (C < 1 || C > 4) {
         throw std::runtime_error(
             "AVX512BW optimization supports 1-4 channels. "
             "Falling back to PyTorch's default implementation.");
     }
-
-    // Determine layout
     bool is_channels_last = !input.is_contiguous() &&
         input.is_contiguous(torch::MemoryFormat::ChannelsLast);
-
-    // For channels-last, check if it's valid
     if (is_channels_last) {
-        if (C != 3 && C != 4) {
+        if (C < 2 || C > 4) {
             throw std::runtime_error(
-                "Channels-last layout requires 3 or 4 channels. "
+                "Channels-last layout requires 2-4 channels. "
                 "Falling back to PyTorch's default implementation.");
         }
         if (C * W_in < 8) {
@@ -864,7 +860,6 @@ torch::Tensor avx512_bilinear_resize(
                 "Falling back to PyTorch's default implementation.");
         }
     } else {
-        // For contiguous layout, check if it's valid
         if (!input.is_contiguous()) {
             throw std::runtime_error(
                 "Input tensor must be contiguous. "
@@ -876,35 +871,26 @@ torch::Tensor avx512_bilinear_resize(
                 "Falling back to PyTorch's default implementation.");
         }
     }
-
-    // Create output tensor
+    TORCH_CHECK(W_in * C <= std::numeric_limits<int32_t>::max() - 64,
+                "Input row too wide for 32-bit gather indices");
     torch::Tensor output;
     if (is_channels_last) {
-        output = torch::empty({N, C, H_out, W_out}, input.options(),
-                          torch::MemoryFormat::ChannelsLast);
+        output = torch::empty({N, C, H_out, W_out}, input.options(), torch::MemoryFormat::ChannelsLast);
     } else {
         output = torch::empty({N, C, H_out, W_out}, input.options());
     }
-
     const double scale_h = avx512_resize::compute_scale(H_in, H_out, align_corners, scales_h);
     const double scale_w = avx512_resize::compute_scale(W_in, W_out, align_corners, scales_w);
-    // Scales enter the key by bit pattern so user-supplied scales_* variants
-    // of the same spatial size map to distinct plans.
     const ResizeKey key{
         C, H_in, W_in, H_out, W_out,
         std::bit_cast<uint64_t>(scale_h), std::bit_cast<uint64_t>(scale_w),
         static_cast<uint8_t>(is_channels_last), static_cast<uint8_t>(align_corners),
         static_cast<uint8_t>(rgb_path)};
-    const std::shared_ptr<const ResizePlan> plan = get_resize_plan(
-        key, H_in, W_in, scale_h, scale_w);
-    bilinear_resize_kernel(
-        *plan, input.data_ptr<uint8_t>(), output.data_ptr<uint8_t>(),
-        N, is_channels_last);
-
+    const std::shared_ptr<const ResizePlan> plan = get_resize_plan(key, H_in, W_in, scale_h, scale_w);
+    bilinear_resize_kernel(*plan, input.data_ptr<uint8_t>(), output.data_ptr<uint8_t>(), N, is_channels_last);
     return output;
 }
 
-// Python binding for the resize function
 torch::Tensor avx512_bilinear_resize_py(
     const torch::Tensor& input,
     torch::IntArrayRef output_size,
@@ -912,56 +898,59 @@ torch::Tensor avx512_bilinear_resize_py(
     std::optional<double> scales_h = std::nullopt,
     std::optional<double> scales_w = std::nullopt,
     const std::string& rgb_path = "cached") {
-
-    return avx512_bilinear_resize(
-        input, output_size, align_corners, scales_h, scales_w,
-        parse_rgb_path(rgb_path));
+    return avx512_bilinear_resize(input, output_size, align_corners, scales_h, scales_w,
+                                  parse_rgb_path(rgb_path));
 }
 
-// Check if AVX512BW is available
-bool check_avx512bw() {
-    return avx512_resize::has_avx512bw();
-}
+bool check_avx512bw() { return avx512_resize::has_avx512bw(); }
 
-// Get version information
-std::string get_version() {
-    return "0.3.0";
-}
+void set_opt_flags(int flags) { g_opt_flags.store(flags & OPT_ALL, std::memory_order_relaxed); }
+int get_opt_flags() { return g_opt_flags.load(std::memory_order_relaxed); }
 
-// Get build information
+std::string get_version() { return "0.4.1"; }
+
 std::string get_build_info() {
-    std::string info = "PyTorch Resize AVX-512 Extension (Bilinear) v0.3.0\n";
+    std::string info = "PyTorch Resize AVX-512 Extension (Bilinear) v0.4.1\n";
     info += "AVX-512BW kernels: target-attributed and runtime-dispatched\n";
-
 #if defined(__GNUC__)
     info += "Compiler: GCC " + std::to_string(__GNUC__) + "." +
-            std::to_string(__GNUC_MINOR__) + "." +
-            std::to_string(__GNUC_PATCHLEVEL__) + "\n";
+            std::to_string(__GNUC_MINOR__) + "." + std::to_string(__GNUC_PATCHLEVEL__) + "\n";
 #endif
-
     return info;
 }
 
-} // namespace
+#endif  // AVX512_BILINEAR_STANDALONE_TEST
 
+}  // namespace
+
+#ifndef AVX512_BILINEAR_STANDALONE_TEST
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "PyTorch Resize AVX-512 Extension: Bilinear kernel";
-
     m.def("resize", &avx512_bilinear_resize_py,
           "AVX-512BW optimized bilinear resize for uint8 tensors",
-          py::arg("input"),
-          py::arg("output_size"),
-          py::arg("align_corners") = false,
-          py::arg("scales_h") = py::none(),
-            py::arg("scales_w") = py::none(),
-            py::arg("rgb_path") = "cached");
-
-    m.def("has_avx512bw", &check_avx512bw,
-          "Check if AVX-512BW is available at runtime");
-
-    m.def("get_version", &get_version,
-          "Get extension version");
-
-    m.def("get_build_info", &get_build_info,
-          "Get build information");
+          py::arg("input"), py::arg("output_size"), py::arg("align_corners") = false,
+          py::arg("scales_h") = py::none(), py::arg("scales_w") = py::none(),
+          py::arg("rgb_path") = "cached");
+    m.def("set_opt_flags", &set_opt_flags,
+          "A/B switches: bit0 = VPERMB widening, bit1 = 64-wide vertical store (default 3)",
+          py::arg("flags"));
+    m.def("get_opt_flags", &get_opt_flags, "Current optimization flags");
+    m.def("has_avx512bw", &check_avx512bw, "Check if AVX-512BW is available at runtime");
+    m.def("get_version", &get_version, "Get extension version");
+    m.def("get_build_info", &get_build_info, "Get build information");
 }
+#endif
+
+#ifdef AVX512_BILINEAR_STANDALONE_TEST
+// Entry point for the standalone test harness.
+void v8_run(const uint8_t* in, uint8_t* out, int64_t N, int64_t C, int64_t Hi, int64_t Wi,
+            int64_t Ho, int64_t Wo, bool cl, bool ac, int rgb_path, int flags) {
+    g_opt_flags.store(flags);
+    const double sh = avx512_resize::compute_scale(Hi, Ho, ac, std::nullopt);
+    const double sw = avx512_resize::compute_scale(Wi, Wo, ac, std::nullopt);
+    const ResizeKey key{C, Hi, Wi, Ho, Wo, std::bit_cast<uint64_t>(sh), std::bit_cast<uint64_t>(sw),
+                        (uint8_t)cl, (uint8_t)ac, (uint8_t)rgb_path};
+    auto plan = get_resize_plan(key, Hi, Wi, sh, sw);
+    bilinear_resize_kernel(*plan, in, out, N, cl);
+}
+#endif

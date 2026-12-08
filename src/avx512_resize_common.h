@@ -1,41 +1,60 @@
 #pragma once
-
 #include <cpuid.h>
 #include <immintrin.h>
-
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <optional>
 
 #if defined(__GNUC__) || defined(__clang__)
-#define AVX512_TARGET __attribute__((target("avx512f,avx512bw,avx512vl")))
+#define AVX512_TARGET __attribute__((target("avx512f,avx512bw,avx512vl,bmi2")))
+#define AVX512_VBMI_TARGET __attribute__((target("avx512f,avx512bw,avx512vl,avx512vbmi,bmi2")))
 #else
 #define AVX512_TARGET
+#define AVX512_VBMI_TARGET
 #endif
 
 namespace avx512_resize {
 
-inline bool has_avx512bw() {
+namespace detail {
+
+// OS saves opmask/ZMM state (XCR0 bits 1,2,5,6,7) and CPU has OSXSAVE+AVX.
+inline bool os_supports_avx512() {
     unsigned int eax, ebx, ecx, edx;
-    if (__get_cpuid_max(0, nullptr) < 7) {
-        return false;
-    }
-
+    if (__get_cpuid_max(0, nullptr) < 7) return false;
     __cpuid(1, eax, ebx, ecx, edx);
-    if ((ecx & (1u << 27)) == 0 || (ecx & (1u << 28)) == 0) {
-        return false;
-    }
-
+    if ((ecx & (1u << 27)) == 0 || (ecx & (1u << 28)) == 0) return false;
     uint32_t xcr0_low, xcr0_high;
     __asm__ volatile("xgetbv" : "=a"(xcr0_low), "=d"(xcr0_high) : "c"(0));
-    if ((xcr0_low & 0xE6u) != 0xE6u) {
-        return false;
-    }
+    return (xcr0_low & 0xE6u) == 0xE6u;
+}
 
+inline bool detect_avx512bw() {
+    if (!os_supports_avx512()) return false;
+    unsigned int eax, ebx, ecx, edx;
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
-    constexpr unsigned int required = (1u << 16) | (1u << 30) | (1u << 31);
+    // AVX512F (16), AVX512BW (30), AVX512VL (31), BMI2 (8)
+    constexpr unsigned int required = (1u << 16) | (1u << 30) | (1u << 31) | (1u << 8);
     return (ebx & required) == required;
+}
+
+inline bool detect_avx512vbmi() {
+    if (!detect_avx512bw()) return false;
+    unsigned int eax, ebx, ecx, edx;
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    return (ecx & (1u << 1)) != 0;  // AVX512_VBMI
+}
+
+}  // namespace detail
+
+inline bool has_avx512bw() {
+    static const bool value = detail::detect_avx512bw();
+    return value;
+}
+
+inline bool has_avx512vbmi() {
+    static const bool value = detail::detect_avx512vbmi();
+    return value;
 }
 
 inline double compute_scale(
@@ -54,23 +73,50 @@ inline double compute_scale(
     return static_cast<double>(input_size) / output_size;
 }
 
-AVX512_TARGET inline void store_u8x16(__m512 values, uint8_t* output, int count) {
-    const __m512 zero = _mm512_setzero_ps();
-    const __m512 max_value = _mm512_set1_ps(255.0f);
-    const __m512 clamped = _mm512_min_ps(_mm512_max_ps(values, zero), max_value);
-    // Round to nearest before truncation: values are >= 0 after clamping, so
-    // adding 0.5f plus cvttps implements round-half-up, matching torch's
-    // rounding of the float reference within +/-1 ulp of the float math.
-    const __m512i integers = _mm512_cvttps_epi32(_mm512_add_ps(clamped, _mm512_set1_ps(0.5f)));
-    const __m256i words = _mm512_cvtusepi32_epi16(integers);
-    const __m128i bytes = _mm256_cvtusepi16_epi8(words);
-    alignas(16) uint8_t packed[16];
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(packed), bytes);
-    if (count == 16) {
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(output), bytes);
-    } else {
-        std::memcpy(output, packed, static_cast<size_t>(count));
-    }
+// float -> int32, clamp to [0,255] then round-half-up (x + 0.5, truncate).
+AVX512_TARGET inline __m512i round_u8_halfup_epi32(__m512 values) {
+    const __m512 clamped = _mm512_min_ps(
+        _mm512_max_ps(values, _mm512_setzero_ps()), _mm512_set1_ps(255.0f));
+    return _mm512_cvttps_epi32(_mm512_add_ps(clamped, _mm512_set1_ps(0.5f)));
 }
 
-} // namespace avx512_resize
+// Half-up rounding WITHOUT clamping, for callers that narrow with signed
+// saturation (packs_epi32 + packus_epi16). Equivalent to the clamped form for
+// NaN and every finite |v| < 2^31; differs only for v >= 2^31 or +inf.
+AVX512_TARGET inline __m512i round_halfup_unclamped_epi32(__m512 values) {
+    return _mm512_cvttps_epi32(_mm512_add_ps(values, _mm512_set1_ps(0.5f)));
+}
+
+// Store the first `count` (1..16) results with half-up rounding.
+// max(v,0) -> +0.5 -> truncate -> VPMOVUSDB. Bit-identical to the clamp-first
+// form for all 2^32 float inputs.
+AVX512_TARGET inline void store_u8x16(__m512 values, uint8_t* output, int count) {
+    const __mmask16 mask = static_cast<__mmask16>(
+        _bzhi_u32(0xFFFFu, static_cast<unsigned>(count)));
+    const __m512i rounded = _mm512_cvttps_epi32(_mm512_add_ps(
+        _mm512_max_ps(values, _mm512_setzero_ps()), _mm512_set1_ps(0.5f)));
+    _mm512_mask_cvtusepi32_storeu_epi8(output, mask, rounded);
+}
+
+// 4 x 16 floats -> 64 uint8 in order; clamp done by the saturating packs.
+AVX512_TARGET inline __m512i pack_u8x64(__m512 a, __m512 b, __m512 c, __m512 d) {
+    const __m512i ab = _mm512_packs_epi32(
+        round_halfup_unclamped_epi32(a), round_halfup_unclamped_epi32(b));
+    const __m512i cd = _mm512_packs_epi32(
+        round_halfup_unclamped_epi32(c), round_halfup_unclamped_epi32(d));
+    const __m512i abcd = _mm512_packus_epi16(ab, cd);
+    const __m512i order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    return _mm512_permutexvar_epi32(order, abcd);
+}
+
+AVX512_TARGET inline void store_u8x64(__m512 a, __m512 b, __m512 c, __m512 d, uint8_t* output) {
+    _mm512_storeu_si512(reinterpret_cast<void*>(output), pack_u8x64(a, b, c, d));
+}
+
+AVX512_TARGET inline void store_u8x64_masked(
+    __m512 a, __m512 b, __m512 c, __m512 d, uint8_t* output, int count) {
+    const __mmask64 mask = _bzhi_u64(~uint64_t{0}, static_cast<unsigned>(count));
+    _mm512_mask_storeu_epi8(output, mask, pack_u8x64(a, b, c, d));
+}
+
+}  // namespace avx512_resize

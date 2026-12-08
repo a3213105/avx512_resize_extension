@@ -91,15 +91,7 @@ $PYTHON_CMD -c "import avx512_resize_extension; print(f'AVX-512BW available: {av
 # Run quick test
 echo ""
 echo -e "${YELLOW}Running quick test...${NC}"
-$PYTHON_CMD -c "
-import torch
-import avx512_resize_extension
-
-# Test basic functionality
-input = torch.randint(0, 256, (1, 3, 224, 224), dtype=torch.uint8)
-output = avx512_resize_extension.resize(input, size=(448, 448))
-print(f'✓ Basic resize test passed: {input.shape} -> {output.shape}')
-"
+"$PYTHON_CMD" "$SCRIPT_DIR/quick_test.py"
 
 echo ""
 echo -e "${GREEN}=========================================${NC}"
