@@ -43,11 +43,10 @@ import torch.nn.functional as F
 
 import avx512_resize_extension as avx
 
-# Shared case definitions live in tools/bench_cases.py (also used by
-# find_optimal_config.py).
-tools_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         os.pardir, "tools")
-sys.path.insert(0, os.path.abspath(tools_dir))
+# Shared case definitions live in scripts/bench_cases.py (also used by
+# tools/find_optimal_config.py); bench_latency.py sits in the same dir.
+script_dir = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, script_dir)
 
 from bench_cases import ALL_MODES, PROFILE_CASES, PROFILE_DOCS
 

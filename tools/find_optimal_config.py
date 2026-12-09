@@ -42,6 +42,8 @@ sys.path.insert(0, str(parent_dir))
 import torch
 import avx512_resize_extension as avx
 
+# Shared case definitions live next to bench_latency.py in scripts/.
+sys.path.insert(0, str(script_dir))
 from bench_cases import (PROFILE_CASES, PROFILE_DOCS, QUICK_CASES,
                          TEST_CASES)
 
@@ -317,7 +319,7 @@ def main():
     parser.add_argument("--profile", action="append", metavar="NAME",
                         choices=sorted(PROFILE_CASES),
                         help="restrict the sweep to the cases of a named "
-                             "micro-arch profile (from bench_cases.py); "
+                             "micro-arch profile (from scripts/bench_cases.py); "
                              "repeatable, overrides --quick")
     parser.add_argument("--modes", nargs="+", default=MODES, choices=MODES,
                         help="Kernel modes to sweep (default: all four)")
@@ -359,7 +361,7 @@ def main():
         cases = [tc for tc in TEST_CASES if tuple(tc[1:]) in wanted]
         if not cases:
             raise SystemExit("--profile matched no TEST_CASES geometries; "
-                             "add matching rows to tools/bench_cases.py "
+                             "add matching rows to scripts/bench_cases.py "
                              "or run the full matrix without --profile")
     else:
         cases = QUICK_CASES if args.quick else TEST_CASES
