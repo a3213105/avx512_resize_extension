@@ -20,34 +20,8 @@ from typing import Optional, Tuple, Union
 import warnings
 
 # Import the C++ extensions implemented by this package.
-_C_bilinear = None
-_C_bicubic = None
 _C_bilinear_u8 = None
 _C_bicubic_u8 = None
-
-try:
-    import avx512_resize_extension._C_bilinear as _C_bilinear
-except ImportError:
-    try:
-        from . import _C_bilinear
-    except ImportError as e:
-        warnings.warn(
-            f"Failed to import AVX512BW bilinear C++ extension: {e}. "
-            "The extension will not be available.",
-            ImportWarning
-        )
-
-try:
-    import avx512_resize_extension._C_bicubic as _C_bicubic
-except ImportError:
-    try:
-        from . import _C_bicubic
-    except ImportError as e:
-        warnings.warn(
-            f"Failed to import AVX512BW bicubic C++ extension: {e}. "
-            "The extension will not be available.",
-            ImportWarning
-        )
 
 try:
     import avx512_resize_extension._C_bilinear_u8 as _C_bilinear_u8
@@ -97,20 +71,15 @@ class AVX512ResizeExtension:
         # tuning, so explicit set_opt_flags/set_option calls are not overwritten.
         self._u8_auto_config = True
         self._u8_last_key = None
-        # f32 (float) family auto-configuration. For `bilinear` we pick the
-        # SPREAD/PACK64 flag and the NHWC rgb_path per shape; for `bicubic` the
-        # C++ side runs its own per-call auto-configure (master switch below).
-        self._f32_auto_config = True
-        self._f32_last_key = None
-        self._f32_last_rgb = 'cached'
+        # The f32 (float) family auto-configuration is gone: the float-lookup
+        # kernels (_C_bilinear/_C_bicubic) have been removed; only the u8
+        # fixed-point kernels remain.
 
     @property
     def is_available(self) -> bool:
         """Check if AVX512BW is available on the current CPU."""
-        # Check if any extension is available
-        for ext, check in [(_C_bilinear, 'has_avx512bw'),
-                           (_C_bicubic, 'check_avx512bw'),
-                           (_C_bilinear_u8, 'has_avx512vbmi'),
+        # Check if the u8 extension is available
+        for ext, check in [(_C_bilinear_u8, 'has_avx512vbmi'),
                            (_C_bicubic_u8, 'check_avx512bw')]:
             if ext is not None:
                 try:
@@ -309,9 +278,8 @@ class AVX512ResizeExtension:
         self,
         input: torch.Tensor,
         size: Tuple[int, int],
-        mode: str = 'bilinear',
+        mode: str = 'bilinear_u8',
         align_corners: bool = False,
-        rgb_path: str = 'cached',
     ) -> torch.Tensor:
         """
         Direct AVX-512BW resize function.
@@ -319,9 +287,8 @@ class AVX512ResizeExtension:
         Args:
             input: Input tensor (NCHW or NHWC format, uint8 dtype)
             size: Output size (H, W)
-            mode: 'bilinear', 'bicubic', 'bilinear_u8', or 'bicubic_u8'
+            mode: 'bilinear_u8' or 'bicubic_u8'
             align_corners: Whether to align corners (default: False)
-            rgb_path: NHWC C3 Bilinear path: 'cached', 'cached_nosplit', or 'legacy'.
 
         Returns:
             Resized tensor
@@ -343,16 +310,10 @@ class AVX512ResizeExtension:
             return _C_bilinear_u8.resize(input, size, align_corners)
         elif mode == 'bicubic_u8' and _C_bicubic_u8 is not None:
             return _C_bicubic_u8.resize(input, size, align_corners)
-        elif mode == 'bilinear' and _C_bilinear is not None:
-            if self._f32_auto_config:
-                rgb_path = self._auto_configure_bilinear_f32(input, size)
-            return _C_bilinear.resize(input, size, align_corners, rgb_path=rgb_path)
-        elif mode == 'bicubic' and _C_bicubic is not None:
-            return _C_bicubic.resize(input, size, align_corners)
         else:
             raise RuntimeError(
                 f"Mode '{mode}' is not supported or extension not available. "
-                "Supported modes: 'bilinear', 'bicubic', 'bilinear_u8', 'bicubic_u8'."
+                "Supported modes: 'bilinear_u8', 'bicubic_u8'."
             )
 
     # ------------------------------------------------------------------
@@ -468,87 +429,6 @@ class AVX512ResizeExtension:
         return _C_bilinear_u8.plan_info(c, h_in, w_in, h_out, w_out,
                                         channels_last, False)
 
-    # ------------------------------------------------------------------
-    # f32 family: option accessors (bilinear flags / bicubic options)
-    # ------------------------------------------------------------------
-    # f32 bicubic C++ defaults (g_opt state); -1 = auto/on-if-supported.
-    F32_BICUBIC_DEFAULTS = {'vbmi': -1, 'pack64': -1, 'pad_lines': -1,
-                            'plan_cache': -1, 'tile_pixels': 0,
-                            'min_work_per_thread': 32768}
-
-    def set_bilinear_opt_flags(self, flags: int) -> None:
-        """f32 bilinear flags: bit0 = SPREAD_VPERMB (C=3 path),
-        bit1 = VERTICAL_PACK64. Default 3 (both on)."""
-        if _C_bilinear is not None:
-            _C_bilinear.set_opt_flags(flags)
-
-    def get_bilinear_opt_flags(self) -> int:
-        return _C_bilinear.get_opt_flags() if _C_bilinear is not None else -1
-
-    def set_bicubic_option(self, name: str, value: int) -> bool:
-        """f32 bicubic option: vbmi | pack64 | pad_lines | plan_cache |
-        tile_pixels | min_work_per_thread | auto_config."""
-        if _C_bicubic is None:
-            return False
-        return bool(_C_bicubic.set_option(name, value))
-
-    def set_bicubic_auto_config(self, enabled: bool) -> None:
-        """Enable/disable f32 bicubic's per-call auto-configure (C++ side).
-        Disable before option sweeps so explicit settings are not
-        overwritten on the next resize call."""
-        if _C_bicubic is not None:
-            _C_bicubic.set_auto_config(bool(enabled))
-
-    def reset_bicubic_options(self) -> None:
-        """Restore f32 bicubic to the C++ default state (up-safe before
-        single-option A-B sweeps, since g_opt is a persistent global)."""
-        self.set_bicubic_auto_config(False)
-        for name, value in self.F32_BICUBIC_DEFAULTS.items():
-            self.set_bicubic_option(name, value)
-
-    # ------------------------------------------------------------------
-    # f32 (float) family: per-shape auto-configure for `bilinear`.
-    # ------------------------------------------------------------------
-    def set_f32_auto_config(self, enabled: bool) -> None:
-        """Enable/disable the per-shape auto-configure of f32 `bilinear`
-        (SPREAD/PACK64 flags + NHWC rgb_path).  Disable it while running an
-        option sweep so explicit set_bilinear_opt_flags / rgb_path values are
-        not overwritten.  `bicubic` runs its own C++ per-call auto-configure;
-        toggle that separately with set_bicubic_auto_config()."""
-        self._f32_auto_config = bool(enabled)
-        self._f32_last_key = None
-
-    def get_f32_auto_config(self) -> bool:
-        return self._f32_auto_config
-
-    def _auto_configure_bilinear_f32(self, input, size) -> str:
-        """Pick the SPREAD/PACK64 flag (stored globally) and the NHWC rgb path
-        for the current shape; re-do the work only when the shape changes and
-        return the rgb path that should be used.
-
-        Rule source: results/optimal_config/OPTIMAL_CONFIG_ANALYSIS.md.
-        Multi-threaded or small/medium images are fastest with the PACK64-only
-        flag (2); the 1080p/1T case keeps the default (3); NHWC uses the
-        cached_nosplit pass (equal at T=1, -17...-70% at T>1)."""
-        n, c = input.size(0), input.size(1)
-        h_in, w_in = input.size(2), input.size(3)
-        h_out, w_out = (size, size) if isinstance(size, int) else size
-        cl = input.is_contiguous(memory_format=torch.channels_last)
-        key = (n, c, h_in, w_in, h_out, w_out, cl)
-        if key == self._f32_last_key:
-            return self._f32_last_rgb
-        self._f32_last_key = key
-        max_dim = max(h_in, w_in)
-        threads = torch.get_num_threads() if hasattr(torch, 'get_num_threads') else 1
-        if threads > 1 or max_dim < 1280:
-            flag = 2                                  # VERTICAL_PACK64 only
-        else:
-            flag = 3                                  # default (both bits)
-        if _C_bilinear is not None:
-            _C_bilinear.set_opt_flags(flag)
-        self._f32_last_rgb = 'cached_nosplit' if cl else 'cached'
-        return self._f32_last_rgb
-
     def set_u8_auto_config(self, enabled: bool) -> None:
         """Enable/disable automatic u8 option configuration.
         Disable before running option sweeps so explicit settings are kept."""
@@ -558,8 +438,7 @@ class AVX512ResizeExtension:
     def get_version(self) -> str:
         """Get the extension version."""
         versions = []
-        for name, ext in [('bilinear', _C_bilinear), ('bicubic', _C_bicubic),
-                  ('bilinear_u8', _C_bilinear_u8), ('bicubic_u8', _C_bicubic_u8)]:
+        for name, ext in [('bilinear_u8', _C_bilinear_u8), ('bicubic_u8', _C_bicubic_u8)]:
             if ext is not None:
                 try:
                     versions.append(f"{name}: {ext.get_version()}")
@@ -570,8 +449,7 @@ class AVX512ResizeExtension:
     def get_build_info(self) -> str:
         """Get build information."""
         infos = []
-        for name, ext in [('bilinear', _C_bilinear), ('bicubic', _C_bicubic),
-                  ('bilinear_u8', _C_bilinear_u8), ('bicubic_u8', _C_bicubic_u8)]:
+        for name, ext in [('bilinear_u8', _C_bilinear_u8), ('bicubic_u8', _C_bicubic_u8)]:
             if ext is not None:
                 try:
                     infos.append(f"\n=== {name.upper()} ===\n{ext.get_build_info()}")
@@ -625,9 +503,8 @@ def is_enabled() -> bool:
 def resize(
     input: torch.Tensor,
     size: Tuple[int, int],
-    mode: str = 'bilinear',
+    mode: str = 'bilinear_u8',
     align_corners: bool = False,
-    rgb_path: str = 'cached',
 ) -> torch.Tensor:
     """
     Direct AVX-512BW resize function.
@@ -635,9 +512,8 @@ def resize(
     Args:
         input: Input tensor (NCHW or NHWC format, uint8 dtype)
         size: Output size (H, W)
-        mode: 'bilinear', 'bicubic', 'bilinear_u8', or 'bicubic_u8'
+        mode: 'bilinear_u8' or 'bicubic_u8'
         align_corners: Whether to align corners (default: False)
-        rgb_path: NHWC C3 Bilinear path ('cached', 'cached_nosplit', 'legacy')
 
     Returns:
         Resized tensor
@@ -645,7 +521,7 @@ def resize(
     Raises:
         RuntimeError: If AVX512BW is not available or input is not supported
     """
-    return _extension.resize(input, size, mode, align_corners, rgb_path)
+    return _extension.resize(input, size, mode, align_corners)
 
 
 def get_version() -> str:
@@ -669,9 +545,8 @@ def set_auto_config(enabled: bool = True) -> None:
     Enable or disable automatic optimization configuration.
 
     When enabled (default), the extension automatically selects optimal
-    optimization flags based on input dimensions and layout:
-    - Bilinear: opt_flags and rgb_path are auto-selected
-    - Bicubic: all options (vbmi, pack64, pad_lines, etc.) are auto-selected
+    optimization flags based on input dimensions and layout before dispatching
+    the u8 fixed-point kernels.
 
     Args:
         enabled: True to enable auto-config, False to disable
@@ -695,19 +570,19 @@ def get_auto_config_info() -> dict:
     """
     info = {
         'auto_config_enabled': True,
-        'bilinear': {},
-        'bicubic': {}
+        'bilinear_u8': {},
+        'bicubic_u8': {}
     }
 
-    if _C_bilinear is not None:
+    if _C_bilinear_u8 is not None:
         try:
-            info['bilinear']['opt_flags'] = _C_bilinear.get_opt_flags()
+            info['bilinear_u8']['opt_flags'] = _C_bilinear_u8.get_opt_flags()
         except Exception:
             pass
 
-    if _C_bicubic is not None:
-        # Bicubic options are internal, not exposed via API
-        info['bicubic']['auto_configured'] = True
+    if _C_bicubic_u8 is not None:
+        # Bicubic u8 options are internal, not exposed via API
+        info['bicubic_u8']['auto_configured'] = True
 
     return info
 
@@ -717,10 +592,10 @@ def print_auto_config_info() -> None:
     info = get_auto_config_info()
     print("=== AVX-512 Resize Auto-Configuration ===")
     print(f"Auto-config enabled: {info['auto_config_enabled']}")
-    if info['bilinear']:
-        print(f"Bilinear opt_flags: {info['bilinear'].get('opt_flags', 'N/A')}")
-    if info['bicubic']:
-        print(f"Bicubic: Auto-configured based on input dimensions")
+    if info['bilinear_u8']:
+        print(f"bilinear_u8 opt_flags: {info['bilinear_u8'].get('opt_flags', 'N/A')}")
+    if info['bicubic_u8']:
+        print(f"bicubic_u8: Auto-configured based on input dimensions")
     print("=" * 40)
 
 
@@ -776,47 +651,3 @@ def plan_info_u8(c: int, h_in: int, w_in: int, h_out: int, w_out: int,
                  channels_last: bool) -> dict:
     """bilinear_u8 plan diagnostics: weight precisions and per-block 16-bit modes."""
     return _extension.plan_info_u8(c, h_in, w_in, h_out, w_out, channels_last)
-
-
-# ---------------------------------------------------------------------------
-# f32 family: module-level helpers (mirror the class methods above)
-# ---------------------------------------------------------------------------
-def set_bilinear_opt_flags(flags: int) -> None:
-    """f32 bilinear flags: bit0 = SPREAD_VPERMB (C=3 path), bit1 =
-    VERTICAL_PACK64. Default 3 (both on)."""
-    _extension.set_bilinear_opt_flags(flags)
-
-
-def get_bilinear_opt_flags() -> int:
-    """Get the current f32 bilinear optimization flags."""
-    return _extension.get_bilinear_opt_flags()
-
-
-def set_f32_auto_config(enabled: bool = True) -> None:
-    """Enable/disable the per-shape auto-configure of f32 `bilinear` (the
-    SPREAD/PACK64 flag + NHWC rgb_path selection).  Disable it while running an
-    option sweep so explicit set_bilinear_opt_flags / rgb_path values are not
-    overwritten.  `bicubic` C++ per-call auto-configure is separate; toggle it
-    with set_bicubic_auto_config()."""
-    _extension.set_f32_auto_config(enabled)
-
-
-def get_f32_auto_config() -> bool:
-    """Whether the f32 `bilinear` per-shape auto-configure is enabled."""
-    return _extension.get_f32_auto_config()
-
-
-def set_bicubic_option(name: str, value: int) -> bool:
-    """f32 bicubic option: vbmi | pack64 | pad_lines | plan_cache |
-    tile_pixels | min_work_per_thread | auto_config."""
-    return _extension.set_bicubic_option(name, value)
-
-
-def set_bicubic_auto_config(enabled: bool = True) -> None:
-    """Enable/disable f32 bicubic's per-call auto-configure (C++ side)."""
-    _extension.set_bicubic_auto_config(enabled)
-
-
-def reset_bicubic_options() -> None:
-    """Restore f32 bicubic options to the C++ default state."""
-    _extension.reset_bicubic_options()

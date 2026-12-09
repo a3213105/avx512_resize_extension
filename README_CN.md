@@ -30,7 +30,6 @@ python setup.py build_ext --inplace
 import avx512_resize_extension as resize_ext
 
 # 直接调用
-result = resize_ext.resize(input_tensor, size=(512, 512), mode="bilinear")
 result_u8 = resize_ext.resize(input_tensor, size=(512, 512), mode="bilinear_u8")
 
 # 或可选地拦截 torch.nn.functional.interpolate
@@ -41,9 +40,7 @@ result = torch.nn.functional.interpolate(
 resize_ext.disable()
 ```
 
-直接调用的 `mode="bilinear"` 和 `mode="bicubic"` 保留原浮点内核；`mode="bilinear_u8"` 和 `mode="bicubic_u8"` 使用新的定点内核。自动拦截符合条件的 uint8 调用时使用定点内核；输入不支持、CPU 指令不可用、使用 `scale_factor` 或 antialias 时回退到 PyTorch。`rgb_path` 仅用于原 Bilinear 内核。
-
-NHWC RGB（C=3）的直接 Bilinear 调用可通过 `rgb_path` 选择路径：`"cached"`（默认，含 SPLIT8）、`"cached_nosplit"`（A/B 对照）或 `"legacy"`（原 dword gather 路径）。其它布局和通道数继续使用现有路径。
+直接调用支持 `mode="bilinear_u8"` 和 `mode="bicubic_u8"` 定点内核（uint8 输入/输出，与 PyTorch 原生 uint8 路径逐位一致）。自动拦截符合条件的 uint8 调用时使用同样内核；输入不支持、CPU 指令不可用、使用 `scale_factor` 或 antialias 时回退到 PyTorch。
 
 ## 正确性
 

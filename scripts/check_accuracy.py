@@ -3,9 +3,9 @@
 Accuracy check: identical input through PyTorch reference vs AVX-512 kernels.
 
 Input is either a list of images (composed into a batch) or a random tensor
-of a given shape; the output size is always given. Bilinear and bicubic are
-both compared against the PyTorch float32 reference (the ground truth the
-kernels are designed to match bitwise after rounding).
+of a given shape; the output size is always given. bilinear_u8 and bicubic_u8
+are compared against PyTorch's native uint8 path (they are designed to match
+it bit for bit).
 
 Usage (pick one):
     # one image or a directory of images as the batch
@@ -16,9 +16,8 @@ Usage (pick one):
     python tests/check_accuracy.py --shape 2 3 720 1280 --out 1080 1920
     python tests/check_accuracy.py --shape 2 3 720 1280 --out 1080 1920 --layout nhwc
 
-    # both axes only; optionally pin the interpolation parameters
+    # optionally pin the interpolation parameters
     ... --align-corners        # default is align_corners=False
-    ... --rgb-path legacy      # bilinear NHWC C3 path selection
 """
 
 import argparse
@@ -101,8 +100,6 @@ def main():
     parser.add_argument("--layout", choices=("nchw", "nhwc"), default="nchw",
                         help="input/output layout (default nchw)")
     parser.add_argument("--align-corners", action="store_true")
-    parser.add_argument("--rgb-path", choices=("cached", "cached_nosplit", "legacy"),
-                        default="cached")
     parser.add_argument("--tolerance", type=int, default=1,
                         help="max allowed abs diff vs the rounded reference")
     args = parser.parse_args()
@@ -132,18 +129,16 @@ def main():
         x = to_layout(x, args.layout)
         src_desc = f"random shape ({n},{c},{h},{w}), seed={seed}"
     print(f"layout: {args.layout.upper()}, out: {size}, "
-          f"align_corners: {args.align_corners}, rgb_path: {args.rgb_path}")
+          f"align_corners: {args.align_corners}")
     print(f"extension: {avx.get_version()}")
 
-    xf = x.float()
     all_ok = True
-    for mode in ("bilinear", "bicubic"):
-        ref = F.interpolate(xf, size=size, mode=mode,
-                            align_corners=args.align_corners)
+    for mode in ("bilinear_u8", "bicubic_u8"):
+        ref = F.interpolate(x, size=size, mode=mode[:-3],
+                            align_corners=args.align_corners, antialias=False)
         try:
             ours = avx.resize(x, size, mode=mode,
-                              align_corners=args.align_corners,
-                              rgb_path=args.rgb_path)
+                              align_corners=args.align_corners)
         except Exception as exc:
             print(f"\n--- {mode} ---\n  -> FAIL: extension raised {exc}")
             all_ok = False

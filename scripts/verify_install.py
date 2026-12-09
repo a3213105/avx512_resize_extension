@@ -6,8 +6,8 @@ Checks, in order:
   1. Python package imports and both native modules load.
   2. The CPU + OS support AVX-512 (AVX512BW, plus AVX512VBMI for the fast
      NHWC C3 path).
-  3. A real resize runs through both bilinear and bicubic kernels and returns
-     sane outputs in both NCHW and NHWC layouts, for every rgb_path variant.
+  3. A real resize runs through both bilinear_u8 and bicubic_u8 kernels and
+     returns sane outputs in both NCHW and NHWC layouts.
 
 Exit code 0 = everything OK, 1 = something failed (each step prints why).
 No other files or arguments needed.
@@ -33,7 +33,7 @@ def step_import():
     print(f"  distribution : pytorch-resize-avx512-extension {avx.__version__}")
     print(f"  torch        : {torch.__version__}")
     ok = True
-    for name, ext in (("bilinear", avx._C_bilinear), ("bicubic", avx._C_bicubic)):
+    for name, ext in (("bilinear_u8", avx._C_bilinear_u8), ("bicubic_u8", avx._C_bicubic_u8)):
         if ext is None:
             print(f"  FAIL  _C_{name} did not import (was the wheel built for "
                   "this platform/python?)")
@@ -52,7 +52,7 @@ def step_hardware():
     print("=" * 70)
     print("[2/3] CPU / OS AVX-512 support")
     print("=" * 70)
-    if avx._C_bilinear is None:
+    if avx._C_bilinear_u8 is None:
         print("  FAIL  cannot probe hardware without the native module")
         return False
     try:
@@ -63,10 +63,8 @@ def step_hardware():
 
     has_bw = avx.is_available()
     print(f"  AVX-512BW (required)      : {'yes' if has_bw else 'NO'}")
-    # The kernel binding only exposes has_avx512bw(); VBMI support selects the
-    # fast NHWC C3 path internally, so report it from /proc/cpuinfo.
-    has_vbmi = _cpuinfo_vbmi()
-    print(f"  AVX512VBMI (fast NHWC C3) : {'yes' if has_vbmi else 'no (legacy fallback in use)'}")
+    has_vbmi = avx._C_bilinear_u8.has_avx512vbmi()
+    print(f"  AVX512VBMI (fast paths)   : {'yes' if has_vbmi else 'no (fallback paths in use)'}")
     print()
     if not has_bw:
         print("  FAIL  this machine cannot run the extension kernels.")
@@ -88,7 +86,7 @@ def _cpuinfo_vbmi() -> bool:
 
 def step_smoke():
     print("=" * 70)
-    print("[3/3] Kernel smoke test (bilinear + bicubic, both layouts)")
+    print("[3/3] Kernel smoke test (bilinear_u8 + bicubic_u8, both layouts)")
     print("=" * 70)
     x_nchw = torch.randint(0, 256, (1, 3, 64, 64), dtype=torch.uint8)
     x_nhwc = x_nchw.to(memory_format=torch.channels_last)
@@ -106,14 +104,9 @@ def step_smoke():
             print(f"  FAIL  {tag}: {exc}")
             failures.append(tag)
 
-    for mode in ("bilinear", "bicubic"):
+    for mode in ("bilinear_u8", "bicubic_u8"):
         run(f"NCHW {mode}", lambda m=mode: avx.resize(x_nchw, (128, 96), mode=m))
         run(f"NHWC {mode}", lambda m=mode: avx.resize(x_nhwc, (128, 96), mode=m))
-
-    if avx._C_bilinear is not None:
-        for path in ("cached", "cached_nosplit", "legacy"):
-            run(f"NHWC bilinear rgb_path={path}",
-                lambda p=path: avx._C_bilinear.resize(x_nhwc, (128, 96), False, rgb_path=p))
 
     print()
     if failures:

@@ -2,20 +2,17 @@
 """
 Torch-native vs AVX-512 resize comparison at the current optimal config.
 
-Runs accuracy + performance for all four kernel paths
-    fp32 : bilinear, bicubic
+Runs accuracy + performance for the u8 fixed-point kernel paths
     u8   : bilinear_u8, bicubic_u8
 against PyTorch's native paths, at thread counts 1/2/4/8.
 
 Optimal configuration (from results/optimal_config sweeps) = production
 settings:
-    bilinear f32   : opt_flag=3 (SPREAD_VPERMB|VERTICAL_PACK64), rgb cached
-    bicubic f32    : per-call auto-config ON (shape-driven options)
     bilinear_u8    : flags=3 (V16|H16), min_parallel_bytes=16384
     bicubic_u8     : all options auto (-1), auto-tuning defaults
 
-Accuracy is measured against torch's float32 F.interpolate output rounded
-to uint8 (the kernels' ground truth): max abs diff, mean abs diff and the
+Accuracy is measured against torch's native uint8 F.interpolate output
+(the u8 kernels are bit-exact to it): max abs diff, mean abs diff and the
 exact-match percentage per case.
 
 Because the OpenMP thread pool is fixed at process start, this driver
@@ -57,7 +54,7 @@ TEST_CASES = [
 QUICK_CASES = TEST_CASES[:5]
 
 # (path, torch reference dtype used for timing)
-PATHS = ["bilinear", "bicubic", "bilinear_u8", "bicubic_u8"]
+PATHS = ["bilinear_u8", "bicubic_u8"]
 
 CSV_FIELDS = [
     "case", "path", "layout", "threads",
@@ -71,10 +68,6 @@ CSV_FIELDS = [
 
 def apply_optimal_config(avx):
     """Pin the extension to the production optimal settings."""
-    # fp32 bilinear: SPREAD_VPERMB | VERTICAL_PACK64
-    avx.set_bilinear_opt_flags(3)
-    # fp32 bicubic: per-call auto-config (production default)
-    avx.set_bicubic_auto_config(True)
     # u8 bilinear: V16 | H16 and the swept-best min work granularity
     avx.set_u8_bilinear_flags(3)
     avx.set_u8_bilinear_min_parallel_bytes(16384)
@@ -127,23 +120,17 @@ def run_worker(threads, cases, warmup, iters, csv_path):
         x_f32 = x_u8.float()
         size = (h_out, w_out)
 
-        # accuracy references: fp32 kernels target torch's float32 output
-        # (rounded to uint8); u8 kernels are bit-exact to torch's native
+        # accuracy reference: the u8 kernels are bit-exact to torch's native
         # uint8 path.
         acc_ref = {}
         for base in ("bilinear", "bicubic"):
-            acc_ref[base] = {}
-            ref_f = F.interpolate(x_f32, size=size, mode=base,
-                                  align_corners=False)
-            acc_ref[base]["fp32"] = \
-                (ref_f + 0.5).clamp_(0, 255).to(torch.uint8)
-            acc_ref[base]["u8"] = F.interpolate(
+            acc_ref[base] = F.interpolate(
                 x_u8, size=size, mode=base, align_corners=False,
                 antialias=False)
 
         for path in PATHS:
             base = path.split("_")[0]
-            ref_u8_out = acc_ref[base]["u8" if path.endswith("_u8") else "fp32"]
+            ref_u8_out = acc_ref[base]
 
             t_u8 = time_fn(lambda: F.interpolate(
                 x_u8, size=size, mode=base, align_corners=False,

@@ -45,13 +45,13 @@ For NHWC RGB (C=3), the V7 VBMI `cached` path measured 9.63x, 12.33x, 7.43x, and
 
 ## Confirm ISA Instructions
 
-Locate the built extension shared objects and inspect the resize row kernels:
+Locate the built extension shared objects and inspect the resize kernels:
 
 ```bash
-nm -S -C avx512_resize_extension/_C_bilinear*.so | grep bilinear_resize_row
-nm -S -C avx512_resize_extension/_C_bicubic*.so | grep bicubic_.*_row
-objdump -d -M intel avx512_resize_extension/_C_bilinear*.so | grep -E 'zmm|vpmovuswb'
-objdump -d -M intel avx512_resize_extension/_C_bicubic*.so | grep -E 'zmm|vpmovuswb'
+nm -S -C avx512_resize_extension/_C_bilinear_u8*.so | grep -E 'resize|madd'
+nm -S -C avx512_resize_extension/_C_bicubic_u8*.so | grep -E 'resize|vertical'
+objdump -d -M intel avx512_resize_extension/_C_bilinear_u8*.so | grep -E 'zmm|vpmulhrsw|vpmaddwd'
+objdump -d -M intel avx512_resize_extension/_C_bicubic_u8*.so | grep -E 'zmm|vpmovuswb'
 ```
 
 The Bilinear row kernel and both Bicubic passes should contain ZMM arithmetic; the byte-pack paths use `vpmovuswb` (AVX-512BW). `has_avx512bw()` reports hardware and OS-state availability; it is separate from checking the compiled machine code.

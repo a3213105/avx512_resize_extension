@@ -1,17 +1,7 @@
 #!/usr/bin/env python3
 """
-Find the optimal AVX-512 resize configuration for all four kernels.
+Find the optimal AVX-512 resize configuration for both u8 kernels.
 
-f32 family (float arithmetic, "best speed" mode; may not be bit-exact to
-torch's uint8 path):
-    * bilinear   (_C_bilinear):  opt_flag bits (SPREAD_VPERMB | VERTICAL_PACK64)
-                                  + NHWC rgb_path
-    * bicubic    (_C_bicubic):   vbmi / pack64 / pad_lines / plan_cache /
-                                  tile_pixels / min_work_per_thread.
-                                  "default" = production per-call auto-config
-                                  (on); "defaults" = the same call with it
-                                  turned off at C++ defaults; the other rows
-                                  pin a single option with auto-config off.
 u8 torch-exact family (fixed-point; bit-identical to torch's uint8 path,
 all options are pure perf switches):
     * bilinear_u8 (_C_bilinear_u8): opt_flag (V16 | H16) + min_parallel_bytes
@@ -19,18 +9,14 @@ all options are pure perf switches):
                                    permute_split | two_phase | plan_cache |
                                    min_work_per_thread
 
-Kernels that cannot handle a geometry (e.g. f32 bilinear requires both
-spatial axes to be resized) are measured via torch's native u8 path and
-flagged source="torch_fallback(1.0x)".
-
 The OpenMP pool is fixed by OMP_NUM_THREADS at process start, so
 find_optimal_config.sh launches one subprocess per thread count; this script
 only records the thread label. The baseline is torch's native uint8
 F.interpolate (unpatched).
 
 Usage:
-    OMP_NUM_THREADS=8 python find_optimal_config.py          # all 4 modes
-    OMP_NUM_THREADS=8 python find_optimal_config.py --quick --modes bicubic bicubic_u8
+    OMP_NUM_THREADS=8 python find_optimal_config.py          # both u8 modes
+    OMP_NUM_THREADS=8 python find_optimal_config.py --quick --modes bicubic_u8
 """
 
 import sys
@@ -114,10 +100,8 @@ QUICK_CASES = [
     ("batch_1080_nchw", 4, 3, 1080, 1920, 720, 1280, "nchw"),
 ]
 
-MODES = ["bilinear", "bicubic", "bilinear_u8", "bicubic_u8"]
+MODES = ["bilinear_u8", "bicubic_u8"]
 MODULE_OF_MODE = {
-    "bilinear": "_C_bilinear",
-    "bicubic": "_C_bicubic",
     "bilinear_u8": "_C_bilinear_u8",
     "bicubic_u8": "_C_bicubic_u8",
 }
@@ -125,18 +109,6 @@ MODULE_OF_MODE = {
 # ---------------------------------------------------------------------------
 # Option defaults and sweeps. value None = "all defaults" baseline row.
 # ---------------------------------------------------------------------------
-BILINEAR_F32_DEFAULT_FLAGS = 3                   # SPREAD_VPERMB | VERTICAL_PACK64
-BILINEAR_F32_DEFAULT_RGB = "cached"
-
-F32_BICUBIC_DEFAULTS = {
-    "vbmi": -1,
-    "pack64": -1,
-    "pad_lines": -1,
-    "plan_cache": -1,
-    "tile_pixels": 0,
-    "min_work_per_thread": 32768,
-}
-
 BILINEAR_U8_DEFAULT_OPT_FLAG = 3                 # V16 | H16
 BILINEAR_U8_DEFAULT_MIN_PAR = 16384
 
@@ -162,30 +134,6 @@ CSV_HEADER = [
 
 # Rows the kernel cannot serve are measured through torch's native u8 path.
 TORCH_FALLBACK_SOURCE = "torch_fallback(1.0x)"
-
-
-def bilinear_sweep(layout):
-    sweep = [("default", None),
-             ("opt_flag", 0), ("opt_flag", 1), ("opt_flag", 2)]
-    if layout == "nhwc":
-        sweep += [("rgb_path", "cached_nosplit"), ("rgb_path", "legacy")]
-    return sweep
-
-
-def bicubic_sweep(multi_thread):
-    # "default" = production per-call auto-config (on); "defaults" = the same
-    # call with auto-config off at C++ defaults; then each single option.
-    sweep = [("default", None), ("defaults", None),
-             ("vbmi", 0), ("vbmi", 1),
-             ("pack64", 0), ("pack64", 1),
-             ("pad_lines", 0), ("pad_lines", 1),
-             ("tile_pixels", 64), ("tile_pixels", 128),
-             ("plan_cache", 0), ("plan_cache", 1)]
-    if multi_thread:
-        sweep += [("min_work_per_thread", 0),
-                  ("min_work_per_thread", 65536),
-                  ("min_work_per_thread", 262144)]
-    return sweep
 
 
 def bilinear_u8_sweep(multi_thread):
@@ -235,11 +183,6 @@ def _torch_baseline_ms(x, size, t_mode, warmup, iters):
 # ---------------------------------------------------------------------------
 # Option application (one option at a time; persistent globals are reset)
 # ---------------------------------------------------------------------------
-def _apply_bilinear_f32(opt_name, opt_value):
-    flag = (opt_value if opt_name == "opt_flag" else BILINEAR_F32_DEFAULT_FLAGS)
-    avx.set_bilinear_opt_flags(flag)
-
-
 def _apply_bilinear_u8(opt_name, opt_value):
     flag = (opt_value if opt_name == "opt_flag"
             else BILINEAR_U8_DEFAULT_OPT_FLAG)
@@ -247,16 +190,6 @@ def _apply_bilinear_u8(opt_name, opt_value):
            else BILINEAR_U8_DEFAULT_MIN_PAR)
     avx.set_u8_bilinear_flags(flag)
     avx.set_u8_bilinear_min_parallel_bytes(mpb)
-
-
-def _apply_bicubic_f32(opt_name, opt_value):
-    # Reset to C++ defaults with auto-config off (g_opt is a persistent
-    # global), then override the single option under test (if any).
-    avx.set_bicubic_auto_config(False)
-    for name, value in F32_BICUBIC_DEFAULTS.items():
-        avx.set_bicubic_option(name, value)
-    if opt_name not in ("default", "defaults") and opt_value is not None:
-        avx.set_bicubic_option(opt_name, opt_value)
 
 
 def _apply_bicubic_u8(opt_name, opt_value):
@@ -281,8 +214,6 @@ def run_case(case, args, multi_thread, writer):
         t_mode = mode.split("_")[0]     # bilinear_u8 -> bilinear (torch name)
         torch_ref = _torch_baseline_ms(x, size, t_mode, args.warmup, args.iters)
         sweep = {
-            "bilinear": bilinear_sweep(layout),
-            "bicubic": bicubic_sweep(multi_thread),
             "bilinear_u8": bilinear_u8_sweep(multi_thread),
             "bicubic_u8": bicubic_u8_sweep(multi_thread),
         }[mode]
@@ -291,37 +222,21 @@ def run_case(case, args, multi_thread, writer):
             if opt_name in MT_ONLY and not multi_thread:
                 continue
 
-            rgb = BILINEAR_F32_DEFAULT_RGB
-            if mode == "bilinear":
-                _apply_bilinear_f32(opt_name, opt_value)
-                if opt_name == "rgb_path":
-                    rgb = opt_value
-            elif mode == "bicubic":
-                if opt_name == "default":
-                    # Production path: per-call auto-config stays on and
-                    # overwrites g_opt with the shape-driven settings.
-                    avx.set_bicubic_auto_config(True)
-                else:
-                    _apply_bicubic_f32(opt_name, opt_value)
-            elif mode == "bilinear_u8":
+            if mode == "bilinear_u8":
                 _apply_bilinear_u8(opt_name, opt_value)
             else:  # bicubic_u8
                 _apply_bicubic_u8(opt_name, opt_value)
 
             try:
                 ams, p95 = _time_fn(
-                    lambda: avx.resize(x, size, mode=mode, rgb_path=rgb),
+                    lambda: avx.resize(x, size, mode=mode),
                     args.warmup, args.iters)
                 source = "kernel"
             except Exception:
-                # The kernel rejects this geometry (e.g. the f32 bilinear
-                # requires both spatial axes to be resized). Record torch's
-                # native u8 path as the result, speedup 1.0x.
+                # The kernel rejects this geometry. Record torch's native u8
+                # path as the result, speedup 1.0x.
                 ams, p95 = torch_ref, torch_ref
                 source = TORCH_FALLBACK_SOURCE
-
-            if mode == "bicubic":
-                avx.set_bicubic_auto_config(True)   # restore production state
 
             writer.writerow([
                 case_name, mode, layout,
@@ -355,7 +270,7 @@ def generate_summary(csv_path, summary_path):
 
     lines = []
     lines.append("=" * 64)
-    lines.append("AVX-512 Resize (f32 + u8) - Optimal Configuration Summary")
+    lines.append("AVX-512 Resize (u8) - Optimal Configuration Summary")
     lines.append(f"Generated: {datetime.now()}")
     lines.append("=" * 64)
     lines.append("")
@@ -384,7 +299,7 @@ def generate_summary(csv_path, summary_path):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Find the optimal AVX-512 resize configuration (f32 + u8)")
+        description="Find the optimal AVX-512 resize configuration (u8)")
     parser.add_argument("--results-dir", type=str,
                         default=str(parent_dir / "results"),
                         help="Base results dir; a per-run timestamped "
@@ -392,7 +307,7 @@ def main():
     parser.add_argument("--quick", action="store_true",
                         help="Run only a small representative subset of cases")
     parser.add_argument("--modes", nargs="+", default=MODES, choices=MODES,
-                        help="Kernel modes to sweep (default: all four)")
+                        help="Kernel modes to sweep (default: both u8 modes)")
     parser.add_argument("--threads", type=int,
                         default=int(os.environ.get("OMP_NUM_THREADS",
                                                     os.cpu_count() or 1)),
@@ -422,7 +337,7 @@ def main():
     cases = QUICK_CASES if args.quick else TEST_CASES
 
     print("=" * 64)
-    print("AVX-512 Resize (f32 + u8) Optimization Search")
+    print("AVX-512 Resize (u8) Optimization Search")
     print(f"  extension version : {avx.get_version()}")
     print(f"  OMP threads       : {args.threads}")
     print(f"  modes             : {args.modes}")
@@ -439,12 +354,8 @@ def main():
         sys.exit(1)
 
     # Drive every option explicitly: turn off the per-shape u8 auto-config (so
-    # it never overwrites the option being measured) and set the f32 baseline
-    # state.
+    # it never overwrites the option being measured).
     avx.set_u8_auto_config(False)
-    avx.set_f32_auto_config(False)
-    avx.set_bilinear_opt_flags(BILINEAR_F32_DEFAULT_FLAGS)
-    avx.set_bicubic_auto_config(True)
 
     if not args.summarize_only:
         with open(results_file, "a", newline="") as f:
@@ -460,9 +371,6 @@ def main():
 
     # Restore production auto-config state before exiting.
     avx.set_u8_auto_config(True)
-    avx.set_bicubic_auto_config(True)
-    avx.set_f32_auto_config(True)
-    avx.set_bilinear_opt_flags(BILINEAR_F32_DEFAULT_FLAGS)
 
     print("\nSaved:")
     print(f"  CSV     : {results_file}")

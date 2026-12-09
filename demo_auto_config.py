@@ -2,8 +2,8 @@
 """
 Demo script showing automatic configuration in action.
 
-This script demonstrates how the extension automatically selects
-optimal configuration based on input dimensions and layout.
+This script demonstrates how the u8 kernels automatically select optimal
+configuration based on input dimensions and layout.
 """
 
 import torch
@@ -30,35 +30,35 @@ def demo_auto_config():
             "name": "Small Image (256x256 -> 512x512)",
             "input": (1, 3, 256, 256),
             "output": (512, 512),
-            "mode": "bilinear",
+            "mode": "bilinear_u8",
             "layout": "NCHW"
         },
         {
             "name": "Medium Image (720p -> 1080p)",
             "input": (1, 3, 720, 1280),
             "output": (1080, 1920),
-            "mode": "bilinear",
+            "mode": "bilinear_u8",
             "layout": "NCHW"
         },
         {
             "name": "Large Image (1080p -> 4K)",
             "input": (1, 3, 1080, 1920),
             "output": (2160, 3840),
-            "mode": "bilinear",
+            "mode": "bilinear_u8",
             "layout": "NCHW"
         },
         {
             "name": "NHWC Medium Image (720p -> 1080p)",
             "input": (1, 3, 720, 1280),
             "output": (1080, 1920),
-            "mode": "bilinear",
+            "mode": "bilinear_u8",
             "layout": "NHWC"
         },
         {
             "name": "Batch Processing (N=4, 720p -> 1080p)",
             "input": (4, 3, 720, 1280),
             "output": (1080, 1920),
-            "mode": "bicubic",
+            "mode": "bicubic_u8",
             "layout": "NCHW"
         },
     ]
@@ -80,36 +80,18 @@ def demo_auto_config():
         print(f"Mode: {case['mode']}")
         print(f"Layout: {case['layout']}")
 
-        # Get configuration before resize
-        print("\n--- Before Resize ---")
-        avx.print_auto_config_info()
-
-        # Perform resize
+        # Perform resize (auto-config is applied per shape inside resize())
         start_time = time.time()
-        if case["mode"] == "bilinear":
-            output = avx._C_bilinear.resize(x, case["output"], False)
-        else:
-            output = avx._C_bicubic.resize(x, case["output"], False)
+        output = avx.resize(x, case["output"], mode=case["mode"])
         elapsed = time.time() - start_time
-
-        # Get configuration after resize
-        print("\n--- After Resize ---")
-        avx.print_auto_config_info()
 
         print(f"\nOutput shape: {tuple(output.shape)}")
         print(f"Resize time: {elapsed*1000:.3f} ms")
 
-        # Interpret configuration
-        if case["mode"] == "bilinear":
-            opt_flags = avx._C_bilinear.get_opt_flags()
-            if opt_flags == 1:
-                print("Configuration: SPREAD_VPERMB (optimized for small images)")
-            elif opt_flags == 2:
-                print("Configuration: VERTICAL_PACK64 (optimized for medium/large images)")
-            elif opt_flags == 3:
-                print("Configuration: ALL (optimized for NHWC layout)")
-            else:
-                print(f"Configuration: opt_flags={opt_flags}")
+        # Report the auto-configured u8 options
+        if case["mode"] == "bilinear_u8":
+            print(f"Configuration: opt_flags={avx.get_u8_bilinear_flags()} "
+                  f"(bit0 = 16-bit vertical, bit1 = 16-bit horizontal)")
 
     print("\n" + "=" * 70)
     print("Demo completed successfully!")

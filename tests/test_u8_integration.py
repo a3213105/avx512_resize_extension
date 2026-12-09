@@ -50,7 +50,7 @@ class U8IntegrationTests(unittest.TestCase):
 
     def test_empty_batch_and_non_cpu(self):
         for mode in ('bilinear', 'bicubic'):
-            ext = self.extension(mode)
+            ext = getattr(avx, '_C_' + mode + '_u8')
             empty = torch.empty((0, 3, 4, 5), dtype=torch.uint8)
             self.assertEqual(ext.resize(empty, (8, 9), False).shape, (0, 3, 8, 9))
             meta = torch.empty((1, 3, 4, 5), dtype=torch.uint8, device='meta')
@@ -99,7 +99,7 @@ class U8IntegrationTests(unittest.TestCase):
     def test_dispatch_and_isa_fallback(self):
         x = torch.randint(256, (1, 3, 7, 11), dtype=torch.uint8)
         for mode in ('bilinear', 'bicubic'):
-            ext = self.extension(mode)
+            ext = getattr(avx, '_C_' + mode + '_u8')
             expected = F.interpolate(x, size=12, mode=mode, align_corners=False)
             wrapped = mock.Mock(wraps=ext)
             with mock.patch.object(avx, '_C_' + mode + '_u8', wrapped):
@@ -123,7 +123,7 @@ class U8IntegrationTests(unittest.TestCase):
         if not avx.is_available():
             self.skipTest('AVX-512 unavailable')
         x = torch.randint(256, (1, 3, 8, 12), dtype=torch.uint8)
-        for mode in ('bilinear', 'bicubic'):
+        for mode in ('bilinear_u8', 'bicubic_u8'):
             ext = getattr(avx, '_C_' + mode)
             if ext is not None:
                 self.assertTrue(torch.equal(avx.resize(x, (16, 24), mode=mode),

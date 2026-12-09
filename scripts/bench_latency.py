@@ -6,7 +6,7 @@ Takes one or more [in_shape -> out_shape] cases and an iteration count, and
 reports average and P99 latency per call for:
   * torch F.interpolate on float32 input (PyTorch's accuracy ground-truth path)
   * torch F.interpolate on uint8 input (PyTorch's native uint8 path)
-  * this extension (bilinear / bicubic; NHWC C3 bilinear route via --rgb-path)
+  * this extension (bilinear_u8 / bicubic_u8 fixed-point kernels)
 
 Only warm calls are timed: each case and variant is warmed up first (which
 also pre-builds the resize plan), tensors are pre-materialized, and the clock
@@ -19,7 +19,7 @@ Usage:
         --case 16,3,720,1280,1080,1920,nhwc \
         --case 16,3,1080,1920,540,960,nhwc \
         --case 16,1,720,1280,1080,1920 \
-        --iters 200 --modes bilinear bicubic
+        --iters 200 --modes bilinear_u8 bicubic_u8
 """
 
 import argparse
@@ -47,7 +47,7 @@ def bench(fn, iters):
     return float(samples.mean()), float(samples.quantile(0.99))
 
 
-def run_case(n, c, h_in, w_in, h_out, w_out, layout, iters, modes, rgb_path):
+def run_case(n, c, h_in, w_in, h_out, w_out, layout, iters, modes):
     channels_last = layout == "nhwc"
     torch.manual_seed(0)
     x = torch.randint(0, 256, (n, c, h_in, w_in), dtype=torch.uint8)
@@ -58,25 +58,25 @@ def run_case(n, c, h_in, w_in, h_out, w_out, layout, iters, modes, rgb_path):
 
     print(f"\nN{n} C{c} {h_in}x{w_in} -> {h_out}x{w_out} "
           f"{'NHWC' if channels_last else 'NCHW'}   ({iters} iters, warm)")
-    print(f"  {'mode':9s} {'variant':10s} {'avg ms':>10s} {'p99 ms':>10s}")
+    print(f"  {'mode':11s} {'variant':10s} {'avg ms':>10s} {'p99 ms':>10s}")
     for mode in modes:
+        base_mode = mode[:-3]   # bilinear_u8 -> bilinear (torch name)
         torch_f32 = bench(
-            lambda: F.interpolate(xf, size=size, mode=mode, align_corners=False),
+            lambda: F.interpolate(xf, size=size, mode=base_mode, align_corners=False),
             iters)
         torch_u8 = bench(
-            lambda: F.interpolate(x, size=size, mode=mode, align_corners=False,
+            lambda: F.interpolate(x, size=size, mode=base_mode, align_corners=False,
                                   antialias=False),
             iters)
         avx512 = bench(
-            lambda: avx.resize(x, size, mode=mode, align_corners=False,
-                               rgb_path=rgb_path),
+            lambda: avx.resize(x, size, mode=mode, align_corners=False),
             iters)
         for name, (avg, p99) in (("torch-f32", torch_f32),
                                  ("torch-u8", torch_u8),
                                  ("avx512", avx512)):
-            print(f"  {mode:9s} {name:10s} {avg:10.3f} {p99:10.3f}")
+            print(f"  {mode:11s} {name:10s} {avg:10.3f} {p99:10.3f}")
         for name, cand in (("f32", torch_f32), ("u8", torch_u8)):
-            print(f"  {mode:9s} vs torch-{name:<3s} avg "
+            print(f"  {mode:11s} vs torch-{name:<3s} avg "
                   f"{cand[0] / avx512[0]:8.2f}x  p99 {cand[1] / avx512[1]:8.2f}x")
 
 
@@ -101,20 +101,17 @@ def main():
                         help="one comma-separated case per --case flag, repeatable")
     parser.add_argument("--iters", type=int, default=100,
                         help="timed iterations per variant (default 100)")
-    parser.add_argument("--modes", nargs="+", default=["bilinear"],
-                        choices=("bilinear", "bicubic"))
-    parser.add_argument("--rgb-path", choices=("cached", "cached_nosplit", "legacy"),
-                        default="cached",
-                        help="NHWC C3 bilinear path used by the extension")
+    parser.add_argument("--modes", nargs="+", default=["bilinear_u8"],
+                        choices=("bilinear_u8", "bicubic_u8"))
     args = parser.parse_args()
 
     if not avx.is_available():
         raise SystemExit("AVX-512 extension not available on this machine. "
                          "Run tests/verify_install.py first.")
     print(f"extension: {avx.get_version()}   iters: {args.iters}   "
-          f"rgb_path: {args.rgb_path}   torch threads: {torch.get_num_threads()}")
+          f"torch threads: {torch.get_num_threads()}")
     for text in args.case:
-        run_case(*parse_case(text), args.iters, args.modes, args.rgb_path)
+        run_case(*parse_case(text), args.iters, args.modes)
     print()
 
 

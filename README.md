@@ -30,7 +30,6 @@ Install the PyTorch build you intend to use before this step. AVX-512 compiler o
 import avx512_resize_extension as resize_ext
 
 # Direct call
-result = resize_ext.resize(input_tensor, size=(512, 512), mode="bilinear")
 result_u8 = resize_ext.resize(input_tensor, size=(512, 512), mode="bilinear_u8")
 
 # Or optionally intercept torch.nn.functional.interpolate
@@ -41,9 +40,7 @@ result = torch.nn.functional.interpolate(
 resize_ext.disable()
 ```
 
-The direct API supports `mode="bilinear"` and `mode="bicubic"` for the existing float-based kernels, and `mode="bilinear_u8"` and `mode="bicubic_u8"` for the fixed-point kernels. Automatic interception uses the fixed-point kernels for eligible uint8 calls, and falls back to PyTorch for unsupported inputs, missing CPU features, `scale_factor`, or antialiasing. `rgb_path` applies only to the original bilinear kernel.
-
-For direct Bilinear calls on NHWC RGB tensors, `rgb_path` selects the implementation: `"cached"` (default, includes SPLIT8), `"cached_nosplit"` (A/B comparison), or `"legacy"` (dword-gather baseline). Other layouts and channel counts use their existing paths.
+The direct API supports `mode="bilinear_u8"` and `mode="bicubic_u8"` for the fixed-point kernels (uint8 input/output, bit-exact to PyTorch's native uint8 path). Automatic interception uses the same kernels for eligible uint8 calls, and falls back to PyTorch for unsupported inputs, missing CPU features, `scale_factor`, or antialiasing.
 
 ## Correctness
 

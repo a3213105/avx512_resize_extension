@@ -1,13 +1,12 @@
 # PyTorch Resize AVX-512 Extension: Current Status
 
-**Updated:** 2026-12-07
+**Updated:** 2026-12-09
 
-Both resize modes now have extension-owned AVX-512 kernels. This replaces the earlier framework-only status in this document.
+The package now ships only the fixed-point uint8 kernels (`_C_bilinear_u8`, `_C_bicubic_u8`). The earlier float-lookup kernels (`avx512_bilinear.cpp`, `avx512_bicubic.cpp`) have been removed; torch interception and the direct API both dispatch to the u8 kernels, and unsupported inputs fall back to PyTorch.
 
 ## Kernels
 
-- **Bilinear (v0.3.0):** `src/avx512_bilinear.cpp` builds per-output byte-offset/weight lookup tables once per call, processes contiguous output-row chunks per thread, and caches two horizontal float rows keyed by input row. NCHW and NHWC C3 use dword gathers with per-lane variable shifts; NHWC C4 gathers packed RGBA pixels. NHWC C3 uses the optional VBMI V7 block planner (PERMB/PERMT2B/SPLIT8/GATHER), falling back to legacy gathers without VBMI.
-- **Bicubic:** `src/avx512_bicubic.cpp` follows the v2 gather-specialized horizontal/vertical design. It builds per-lane tables, uses NCHW/C1 variable-shift, NHWC C2 per-tap, C3 RGB compaction, and C4 packed-pixel paths, and keeps a four-row per-thread cache instead of a full-image float intermediate. Unsafe tail gathers use scalar loads. Rows are parallelized with OpenMP.
+- **Bilinear (u8, v0.3.0):** `src/avx512_bilinear_u8.cpp` quantizes the two-tap weights to int16 per axis and computes the horizontal/vertical passes with a `VPMULHRSW` 16-bit form (a 32-bit `VPMADDWD` kernel is the fallback). Output is bit-exact to PyTorch's CPU uint8 bilinear path (`antialias=False`).
 - **Shared dispatch:** `src/avx512_resize_common.h` checks CPUID features and OS-enabled XCR0 state. AVX-512 target attributes are applied only to kernel functions; the whole extension is not compiled with global AVX-512 flags.
 
 Supported inputs remain CPU `uint8`, 4D contiguous NCHW or channels-last, 1-4 channels, and positive 2D input/output sizes. Channels-last supports 3 or 4 channels.
