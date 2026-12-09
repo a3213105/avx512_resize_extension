@@ -42,8 +42,8 @@ sys.path.insert(0, str(parent_dir))
 import torch
 import avx512_resize_extension as avx
 
-# Shared case definitions live next to bench_latency.py in scripts/.
-sys.path.insert(0, str(script_dir))
+# Shared case definitions live in scripts/ next to bench_latency.py.
+sys.path.insert(0, str(parent_dir / "scripts"))
 from bench_cases import (PROFILE_CASES, PROFILE_DOCS, QUICK_CASES,
                          TEST_CASES)
 
