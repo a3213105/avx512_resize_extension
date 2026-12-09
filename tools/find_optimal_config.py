@@ -293,6 +293,8 @@ def generate_summary(csv_path, summary_path):
     best_single = {}
     with open(csv_path, newline="") as f:
         for row in csv.DictReader(f):
+            if row.get("test_case") in (None, "test_case"):
+                continue   # duplicated header row (parallel appends)
             src = row.get("source", "kernel")
             if src == TORCH_FALLBACK_SOURCE:
                 continue   # kernel-unsupported row: excluded from ranking
@@ -356,6 +358,15 @@ def main():
                         default=int(os.environ.get("OMP_NUM_THREADS",
                                                     os.cpu_count() or 1)),
                         help="CSV thread label (actual threads via OMP_NUM_THREADS)")
+    parser.add_argument("--shard-count", type=int, default=1,
+                        help="Number of case shards (parallel instances split "
+                             "the case list by round-robin)")
+    parser.add_argument("--shard-index", type=int, default=0,
+                        help="This instance's shard index in [0, shard_count)")
+    parser.add_argument("--list-shard-count", action="store_true",
+                        help="Print the number of cases (the max shard count) "
+                             "and exit; used by the parallel wrapper to decide "
+                             "how many workers to launch")
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--csv-out", type=str, default=None,
@@ -365,6 +376,10 @@ def main():
                         help="Path for the combined summary (regenerated each run)")
     parser.add_argument("--summarize-only", action="store_true",
                         help="Only regenerate the summary from --csv-out")
+    parser.add_argument("--no-header", action="store_true",
+                        help="Never write the CSV header row (parallel "
+                             "workers append into a CSV the parent already "
+                             "created with the header)")
     args = parser.parse_args()
 
     results_dir = Path(args.results_dir)
@@ -375,25 +390,40 @@ def main():
         else results_dir / f"optimal_{run_id}.csv"
     summary_file = Path(args.summary_out) if args.summary_out \
         else results_dir / f"optimal_summary_{run_id}.txt"
-    is_new_csv = not (results_file.exists() and results_file.stat().st_size > 0)
+    is_new_csv = (not results_file.exists()
+                  or results_file.stat().st_size == 0) \
+        and not args.no_header
 
     multi_thread = args.threads > 1
     if args.profile:
-        # Profile entries are bench-string cases; TEST_CASES uses tuples.
-        def norm(case_str):
-            parts = case_str.split(",")
-            vals = [int(v) for v in parts[:6]]
-            return tuple(vals + [parts[6] if len(parts) == 7 else "nchw"])
-
-        wanted = {norm(c) for prof in args.profile
-                  for _lbl, c, _note in PROFILE_CASES[prof]}
-        cases = [tc for tc in TEST_CASES if tuple(tc[1:]) in wanted]
-        if not cases:
-            raise SystemExit("--profile matched no TEST_CASES geometries; "
-                             "add matching rows to scripts/bench_cases.py "
-                             "or run the full matrix without --profile")
+        # Profile entries are bench strings "N,C,HIN,WIN,HOUT,WOUT[,layout]";
+        # turn each into a named case tuple (profiles may hold geometries that
+        # are not rows of the broad TEST_CASES matrix).
+        cases = []
+        seen = set()
+        for prof in args.profile:
+            for lbl, case_str, _note in PROFILE_CASES[prof]:
+                parts = case_str.split(",")
+                vals = [int(v) for v in parts[:6]]
+                layout = parts[6] if len(parts) == 7 else "nchw"
+                tc = (f"{prof}_{lbl}", *vals, layout)
+                if tc not in seen:
+                    seen.add(tc)
+                    cases.append(tc)
+        cases.sort()
     else:
         cases = QUICK_CASES if args.quick else TEST_CASES
+
+    if args.list_shard_count:
+        print(len(cases))
+        return
+
+    # Round-robin shard of the case list for parallel instances.
+    if args.shard_count > 1:
+        cases = cases[args.shard_index::args.shard_count]
+        if not cases:
+            raise SystemExit(f"--shard-index {args.shard_index} selects no "
+                             f"cases with shard-count {args.shard_count}")
 
     print("=" * 64)
     print("AVX-512 Resize Optimization Search")
@@ -402,6 +432,9 @@ def main():
         print(f"  profiles          : {', '.join(args.profile)} - "
               f"{PROFILE_DOCS[args.profile[0]]}")
     print(f"  OMP threads       : {args.threads}")
+    if args.shard_count > 1:
+        print(f"  shard             : {args.shard_index + 1}/{args.shard_count} "
+              f"({len(cases)} cases)")
     print(f"  modes             : {args.modes}")
     print(f"  iters / warmup    : {args.iters} / {args.warmup}")
     print(f"  cases             : {len(cases)}")
