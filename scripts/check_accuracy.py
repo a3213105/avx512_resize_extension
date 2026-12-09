@@ -5,7 +5,9 @@ Accuracy check: identical input through PyTorch reference vs AVX-512 kernels.
 Input is either a list of images (composed into a batch) or a random tensor
 of a given shape; the output size is always given. bilinear_u8 and bicubic_u8
 are compared against PyTorch's native uint8 path (they are designed to match
-it bit for bit).
+it bit for bit). --f32 additionally checks the float32 kernels against
+PyTorch's float path (small ULP-level differences are expected; they only
+need to stay within --f32-tolerance, default 1e-4).
 
 Usage (pick one):
     # one image or a directory of images as the batch
@@ -87,6 +89,16 @@ def compare(tag, out_ext, out_ref, tolerance):
     return status == "PASS"
 
 
+def compare_f32(out_ext, out_ref, tolerance):
+    print(f"\n--- f32 (torch.float32 ref) ---")
+    diff = (out_ext - out_ref).abs()
+    mx, mean = float(diff.max()), float(diff.mean())
+    print(f"  max_abs={mx:.3e}  mean_abs={mean:.3e}")
+    status = "PASS" if mx <= tolerance else "FAIL"
+    print(f"  -> {status} (tolerance={tolerance:.1e})")
+    return status == "PASS"
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -102,6 +114,12 @@ def main():
     parser.add_argument("--align-corners", action="store_true")
     parser.add_argument("--tolerance", type=int, default=1,
                         help="max allowed abs diff vs the rounded reference")
+    parser.add_argument("--f32", action="store_true",
+                        help="also check the bilinear_f32 / bicubic_f32 "
+                             "float kernels against the torch float path")
+    parser.add_argument("--f32-tolerance", type=float, default=1e-4,
+                        help="max allowed abs diff for the f32 kernels "
+                             "vs torch float reference (default 1e-4)")
     args = parser.parse_args()
 
     if not avx.is_available():
@@ -144,6 +162,21 @@ def main():
             all_ok = False
             continue
         all_ok &= compare(mode, ours, ref, args.tolerance)
+
+    if args.f32:
+        xf = x.float()
+        for mode in ("bilinear_f32", "bicubic_f32"):
+            ref = F.interpolate(xf, size=size, mode=mode.split("_")[0],
+                                align_corners=args.align_corners)
+            try:
+                ours = avx.resize(xf, size, mode=mode,
+                                  align_corners=args.align_corners)
+            except Exception as exc:
+                print(f"\n--- {mode} ---\n  -> FAIL: extension raised {exc}")
+                all_ok = False
+                continue
+            print(f"\n--- {mode} ---")
+            all_ok &= compare_f32(ours, ref, args.f32_tolerance)
 
     print("\n" + ("ALL MODES PASS" if all_ok else "FAILURE DETECTED"))
     return 0 if all_ok else 1
