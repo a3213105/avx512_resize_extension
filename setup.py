@@ -61,6 +61,8 @@ ext_modules = []
 extensions = [
     ("_C_bilinear_u8", "src/avx512_bilinear_u8.cpp"),
     ("_C_bicubic_u8", "src/avx512_bicubic_u8.cpp"),
+    ("_C_bilinear_f32", "src/avx512_bilinear_fp32.cpp"),
+    ("_C_bicubic_f32", "src/avx512_bicubic_fp32.cpp"),
 ]
 
 for ext_name, source_file in extensions:

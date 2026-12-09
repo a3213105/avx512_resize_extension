@@ -6,7 +6,8 @@ Takes one or more [in_shape -> out_shape] cases and an iteration count, and
 reports average and P99 latency per call for:
   * torch F.interpolate on float32 input (PyTorch's accuracy ground-truth path)
   * torch F.interpolate on uint8 input (PyTorch's native uint8 path)
-  * this extension (bilinear_u8 / bicubic_u8 fixed-point kernels)
+  * this extension (bilinear_u8 / bicubic_u8 fixed-point kernels, or
+    bilinear_f32 / bicubic_f32 float kernels)
 
 Only warm calls are timed: each case and variant is warmed up first (which
 also pre-builds the resize plan), tensors are pre-materialized, and the clock
@@ -60,7 +61,8 @@ def run_case(n, c, h_in, w_in, h_out, w_out, layout, iters, modes):
           f"{'NHWC' if channels_last else 'NCHW'}   ({iters} iters, warm)")
     print(f"  {'mode':11s} {'variant':10s} {'avg ms':>10s} {'p99 ms':>10s}")
     for mode in modes:
-        base_mode = mode[:-3]   # bilinear_u8 -> bilinear (torch name)
+        base_mode = mode.split("_")[0]   # bilinear_u8 / bilinear_f32 -> bilinear
+        f32_mode = mode.endswith("_f32")
         torch_f32 = bench(
             lambda: F.interpolate(xf, size=size, mode=base_mode, align_corners=False),
             iters)
@@ -68,8 +70,9 @@ def run_case(n, c, h_in, w_in, h_out, w_out, layout, iters, modes):
             lambda: F.interpolate(x, size=size, mode=base_mode, align_corners=False,
                                   antialias=False),
             iters)
+        x_avx = xf if f32_mode else x
         avx512 = bench(
-            lambda: avx.resize(x, size, mode=mode, align_corners=False),
+            lambda: avx.resize(x_avx, size, mode=mode, align_corners=False),
             iters)
         for name, (avg, p99) in (("torch-f32", torch_f32),
                                  ("torch-u8", torch_u8),
@@ -102,7 +105,8 @@ def main():
     parser.add_argument("--iters", type=int, default=100,
                         help="timed iterations per variant (default 100)")
     parser.add_argument("--modes", nargs="+", default=["bilinear_u8"],
-                        choices=("bilinear_u8", "bicubic_u8"))
+                        choices=("bilinear_u8", "bicubic_u8",
+                                 "bilinear_f32", "bicubic_f32"))
     args = parser.parse_args()
 
     if not avx.is_available():

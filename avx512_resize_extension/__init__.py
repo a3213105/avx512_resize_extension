@@ -1,13 +1,19 @@
 """
 AVX-512BW Optimized Resize Extension for PyTorch
 
-This module provides AVX-512 Bilinear and Bicubic resize for CPU uint8 tensors.
+This module provides AVX-512 Bilinear and Bicubic resize for CPU tensors:
+
+- uint8 fixed-point kernels (bilinear_u8 / bicubic_u8): bit-exact to
+  PyTorch's native uint8 path.
+- float32 kernels (bilinear_f32 / bicubic_f32): float32 input/output,
+  matching PyTorch's float path to within ~2 ULP (not bit-exact).
 
 Usage:
     import torch
     import avx512_resize_extension
 
-    # Enable AVX-512 Bilinear and Bicubic interception
+    # Enable AVX-512 interception (uint8 always; float32 opt-in via
+    # avx512_resize_extension.set_f32_interception(True))
     avx512_resize_extension.enable()
 
     # Now resize operations will use AVX-512BW when applicable
@@ -22,6 +28,8 @@ import warnings
 # Import the C++ extensions implemented by this package.
 _C_bilinear_u8 = None
 _C_bicubic_u8 = None
+_C_bilinear_f32 = None
+_C_bicubic_f32 = None
 
 try:
     import avx512_resize_extension._C_bilinear_u8 as _C_bilinear_u8
@@ -47,6 +55,30 @@ except ImportError:
             ImportWarning
         )
 
+try:
+    import avx512_resize_extension._C_bilinear_f32 as _C_bilinear_f32
+except ImportError:
+    try:
+        from . import _C_bilinear_f32
+    except ImportError as e:
+        warnings.warn(
+            f"Failed to import AVX512BW bilinear f32 C++ extension: {e}. "
+            "The f32 bilinear path will not be available.",
+            ImportWarning
+        )
+
+try:
+    import avx512_resize_extension._C_bicubic_f32 as _C_bicubic_f32
+except ImportError:
+    try:
+        from . import _C_bicubic_f32
+    except ImportError as e:
+        warnings.warn(
+            f"Failed to import AVX512BW bicubic f32 C++ extension: {e}. "
+            "The f32 bicubic path will not be available.",
+            ImportWarning
+        )
+
 
 class AVX512ResizeExtension:
     """
@@ -56,8 +88,8 @@ class AVX512ResizeExtension:
     check if it's available on the current system.
 
     Supported modes:
-    - bilinear: AVX-512BW optimized bilinear interpolation
-    - bicubic: AVX-512BW optimized bicubic interpolation
+    - bilinear_u8 / bicubic_u8: fixed-point kernels for uint8 tensors
+    - bilinear_f32 / bicubic_f32: float kernels for float32 tensors
 
     """
 
@@ -71,16 +103,18 @@ class AVX512ResizeExtension:
         # tuning, so explicit set_opt_flags/set_option calls are not overwritten.
         self._u8_auto_config = True
         self._u8_last_key = None
-        # The f32 (float) family auto-configuration is gone: the float-lookup
-        # kernels (_C_bilinear/_C_bicubic) have been removed; only the u8
-        # fixed-point kernels remain.
+        # float32 interception of F.interpolate is opt-in: the f32 kernels
+        # match torch's float path to ~1-3 ULP, not bit-exactly, so automatic
+        # interception is off by default to avoid changing numerics silently.
+        self._f32_intercept = False
 
     @property
     def is_available(self) -> bool:
         """Check if AVX512BW is available on the current CPU."""
-        # Check if the u8 extension is available
         for ext, check in [(_C_bilinear_u8, 'has_avx512vbmi'),
-                           (_C_bicubic_u8, 'check_avx512bw')]:
+                           (_C_bicubic_u8, 'check_avx512bw'),
+                           (_C_bilinear_f32, 'has_avx512bw'),
+                           (_C_bicubic_f32, 'check_avx512bw')]:
             if ext is not None:
                 try:
                     if getattr(ext, check)():
@@ -154,12 +188,23 @@ class AVX512ResizeExtension:
         """
         Optimized version of torch.nn.functional.interpolate.
 
-        Uses AVX-512BW for bilinear and bicubic resize of uint8 tensors when applicable.
+        uint8 inputs always dispatch to the AVX-512 fixed-point kernels when
+        applicable. float32 inputs dispatch to the f32 kernels only when the
+        user opted in via set_f32_interception(True); every unsupported case
+        falls back to PyTorch.
         """
-
-        # Only optimize bilinear and bicubic modes for uint8 tensors
         supported_modes = ['bilinear', 'bicubic']
-        if mode not in supported_modes or input.dtype != torch.uint8:
+        if mode not in supported_modes:
+            return self._original_interpolate(
+                input, size, scale_factor, mode, align_corners,
+                recompute_scale_factor, antialias
+            )
+
+        if input.dtype == torch.uint8:
+            f32 = False
+        elif input.dtype == torch.float32 and self._f32_intercept:
+            f32 = True
+        else:
             return self._original_interpolate(
                 input, size, scale_factor, mode, align_corners,
                 recompute_scale_factor, antialias
@@ -174,10 +219,16 @@ class AVX512ResizeExtension:
             )
 
         try:
-            ext = _C_bilinear_u8 if mode == 'bilinear' else _C_bicubic_u8
-            available = (ext is not None and
-                         (ext.has_avx512vbmi() if mode == 'bilinear'
-                          else ext.check_avx512bw()))
+            if f32:
+                ext = _C_bilinear_f32 if mode == 'bilinear' else _C_bicubic_f32
+                available = ext is not None and (
+                    getattr(ext, 'check_avx512bw', None) or
+                    getattr(ext, 'has_avx512bw'))()
+            else:
+                ext = _C_bilinear_u8 if mode == 'bilinear' else _C_bicubic_u8
+                available = (ext is not None and
+                             (ext.has_avx512vbmi() if mode == 'bilinear'
+                              else ext.check_avx512bw()))
             if available:
                 output_size = (size, size) if isinstance(size, int) else size
                 return ext.resize(input, output_size, bool(align_corners))
@@ -246,8 +297,7 @@ class AVX512ResizeExtension:
         Check if AVX-512BW can be used for this input.
 
         Returns True if:
-        - Input is 4D (NCHW or NHWC)
-        - Input dtype is uint8
+        - Input is 4D (NCHW or NHWC), uint8 or float32
         - Channel count is 1-4
         - Layout is contiguous or channels-last
         """
@@ -255,7 +305,7 @@ class AVX512ResizeExtension:
             return False
 
         # Check dtype
-        if input.dtype != torch.uint8:
+        if input.dtype not in (torch.uint8, torch.float32):
             return False
 
         if isinstance(size, int) and not isinstance(size, bool):
@@ -280,15 +330,19 @@ class AVX512ResizeExtension:
         size: Tuple[int, int],
         mode: str = 'bilinear_u8',
         align_corners: bool = False,
+        rgb_path: str = 'cached',
     ) -> torch.Tensor:
         """
         Direct AVX-512BW resize function.
 
         Args:
-            input: Input tensor (NCHW or NHWC format, uint8 dtype)
+            input: Input tensor (NCHW or NHWC format; uint8/u8 modes or
+                float32/f32 modes)
             size: Output size (H, W)
-            mode: 'bilinear_u8' or 'bicubic_u8'
+            mode: 'bilinear_u8', 'bicubic_u8', 'bilinear_f32', or 'bicubic_f32'
             align_corners: Whether to align corners (default: False)
+            rgb_path: bilinear_f32 NHWC C3 path: 'cached', 'cached_nosplit',
+                or 'legacy'
 
         Returns:
             Resized tensor
@@ -296,7 +350,9 @@ class AVX512ResizeExtension:
         Raises:
             RuntimeError: If AVX512BW is not available or input is not supported
 
-        The u8 modes use fixed-point arithmetic and match PyTorch's uint8 path.
+        The u8 modes use fixed-point arithmetic and match PyTorch's uint8
+        path bit for bit. The f32 modes run in float and match PyTorch's
+        float path to within ~2 ULP.
         """
         if not self.is_available:
             raise RuntimeError(
@@ -310,11 +366,26 @@ class AVX512ResizeExtension:
             return _C_bilinear_u8.resize(input, size, align_corners)
         elif mode == 'bicubic_u8' and _C_bicubic_u8 is not None:
             return _C_bicubic_u8.resize(input, size, align_corners)
+        elif mode == 'bilinear_f32' and _C_bilinear_f32 is not None:
+            return _C_bilinear_f32.resize(input, size, align_corners,
+                                          rgb_path=rgb_path)
+        elif mode == 'bicubic_f32' and _C_bicubic_f32 is not None:
+            return _C_bicubic_f32.resize(input, size, align_corners)
         else:
             raise RuntimeError(
                 f"Mode '{mode}' is not supported or extension not available. "
-                "Supported modes: 'bilinear_u8', 'bicubic_u8'."
+                "Supported modes: 'bilinear_u8', 'bicubic_u8', "
+                "'bilinear_f32', 'bicubic_f32'."
             )
+
+    def set_f32_interception(self, enabled: bool) -> None:
+        """Opt in/out of dispatching float32 F.interpolate calls to the f32
+        kernels when enable() is active. Off by default: the f32 kernels match
+        torch's float path to ~1-3 ULP, not bit-exactly."""
+        self._f32_intercept = bool(enabled)
+
+    def get_f32_interception(self) -> bool:
+        return self._f32_intercept
 
     # ------------------------------------------------------------------
     # uint8 family: auto-configuration + option accessors
@@ -438,7 +509,8 @@ class AVX512ResizeExtension:
     def get_version(self) -> str:
         """Get the extension version."""
         versions = []
-        for name, ext in [('bilinear_u8', _C_bilinear_u8), ('bicubic_u8', _C_bicubic_u8)]:
+        for name, ext in [('bilinear_u8', _C_bilinear_u8), ('bicubic_u8', _C_bicubic_u8),
+                          ('bilinear_f32', _C_bilinear_f32), ('bicubic_f32', _C_bicubic_f32)]:
             if ext is not None:
                 try:
                     versions.append(f"{name}: {ext.get_version()}")
@@ -449,7 +521,8 @@ class AVX512ResizeExtension:
     def get_build_info(self) -> str:
         """Get build information."""
         infos = []
-        for name, ext in [('bilinear_u8', _C_bilinear_u8), ('bicubic_u8', _C_bicubic_u8)]:
+        for name, ext in [('bilinear_u8', _C_bilinear_u8), ('bicubic_u8', _C_bicubic_u8),
+                          ('bilinear_f32', _C_bilinear_f32), ('bicubic_f32', _C_bicubic_f32)]:
             if ext is not None:
                 try:
                     infos.append(f"\n=== {name.upper()} ===\n{ext.get_build_info()}")
@@ -505,15 +578,19 @@ def resize(
     size: Tuple[int, int],
     mode: str = 'bilinear_u8',
     align_corners: bool = False,
+    rgb_path: str = 'cached',
 ) -> torch.Tensor:
     """
     Direct AVX-512BW resize function.
 
     Args:
-        input: Input tensor (NCHW or NHWC format, uint8 dtype)
+        input: Input tensor (NCHW or NHWC format; uint8/u8 modes or
+            float32/f32 modes)
         size: Output size (H, W)
-        mode: 'bilinear_u8' or 'bicubic_u8'
+        mode: 'bilinear_u8', 'bicubic_u8', 'bilinear_f32', or 'bicubic_f32'
         align_corners: Whether to align corners (default: False)
+        rgb_path: bilinear_f32 NHWC C3 path ('cached', 'cached_nosplit',
+            'legacy')
 
     Returns:
         Resized tensor
@@ -521,7 +598,7 @@ def resize(
     Raises:
         RuntimeError: If AVX512BW is not available or input is not supported
     """
-    return _extension.resize(input, size, mode, align_corners)
+    return _extension.resize(input, size, mode, align_corners, rgb_path)
 
 
 def get_version() -> str:
@@ -651,3 +728,44 @@ def plan_info_u8(c: int, h_in: int, w_in: int, h_out: int, w_out: int,
                  channels_last: bool) -> dict:
     """bilinear_u8 plan diagnostics: weight precisions and per-block 16-bit modes."""
     return _extension.plan_info_u8(c, h_in, w_in, h_out, w_out, channels_last)
+
+
+# ---------------------------------------------------------------------------
+# f32 family public API (bilinear_f32 / bicubic_f32 option controls)
+# ---------------------------------------------------------------------------
+def set_f32_interception(enabled: bool = False) -> None:
+    """Opt in/out of dispatching float32 F.interpolate calls to the f32
+    kernels when enable() is active. Off by default: the f32 kernels match
+    torch's float path to ~1-3 ULP, not bit-exactly."""
+    _extension.set_f32_interception(enabled)
+
+
+def get_f32_interception() -> bool:
+    """Whether float32 F.interpolate interception is active."""
+    return _extension.get_f32_interception()
+
+
+def set_bilinear_f32_opt_flags(flags: int) -> None:
+    """bilinear_f32 flags: bit0 = SPREAD_VPERMB (C=3 path), bit1 =
+    VERTICAL_PACK64. Default 3 (both on)."""
+    if _C_bilinear_f32 is not None:
+        _C_bilinear_f32.set_opt_flags(flags)
+
+
+def get_bilinear_f32_opt_flags() -> int:
+    """Get the current bilinear_f32 optimization flags."""
+    return _C_bilinear_f32.get_opt_flags() if _C_bilinear_f32 is not None else -1
+
+
+def set_bicubic_f32_option(name: str, value: int) -> bool:
+    """bicubic_f32 option: vbmi | pack64 | pad_lines | plan_cache |
+    tile_pixels | min_work_per_thread | auto_config."""
+    if _C_bicubic_f32 is None:
+        return False
+    return bool(_C_bicubic_f32.set_option(name, value))
+
+
+def set_bicubic_f32_auto_config(enabled: bool = True) -> None:
+    """Enable/disable bicubic_f32's per-call auto-configure (C++ side)."""
+    if _C_bicubic_f32 is not None:
+        _C_bicubic_f32.set_auto_config(bool(enabled))
