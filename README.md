@@ -55,7 +55,7 @@ It compares against float interpolation followed by conversion to `uint8`. Both 
 The original kernels follow float-reference conversion semantics and are not guaranteed to match PyTorch's direct uint8 path. The fixed-point kernels target the native PyTorch uint8 path for `antialias=False`; verify against the PyTorch version in use with:
 
 ```bash
-OMP_NUM_THREADS=4 python -m unittest discover -s tests -p test_u8_integration.py -v
+OMP_NUM_THREADS=4 python -m unittest discover -s tests -p test_all_integration.py -v
 ```
 
 ## Performance Snapshot

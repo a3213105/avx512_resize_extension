@@ -55,7 +55,7 @@ OMP_NUM_THREADS=4 python tests/check_accuracy.py --shape 2,3,128,128 --out 256 2
 原浮点内核遵循 float 参考的转换语义，不保证与 PyTorch 原生 uint8 路径逐位一致。新定点内核以 `antialias=False` 的 PyTorch 原生 uint8 路径为目标，可针对当前 PyTorch 版本验证：
 
 ```bash
-OMP_NUM_THREADS=4 python -m unittest discover -s tests -p test_u8_integration.py -v
+OMP_NUM_THREADS=4 python -m unittest discover -s tests -p test_all_integration.py -v
 ```
 
 ## 性能快照
