@@ -43,30 +43,35 @@ import torch.nn.functional as F
 
 import avx512_resize_extension as avx
 
-# (label, case, modes) - case is N,C,HIN,WIN,HOUT,WOUT[,nchw|nhwc]
+# (label, case, comment) - case is N,C,HIN,WIN,HOUT,WOUT[,nchw|nhwc].
+# Every case is benchmarked on all four kernels (both precisions) so u8 and
+# f32 paths can be compared on the same workload.
+ALL_MODES = ("bilinear_u8", "bicubic_u8", "bilinear_f32", "bicubic_f32")
 PROFILE_CASES = {
     # Load-bound: contiguous data loading limited (NHWC RGB(A) streams)
     "load": [
         ("L1", "1,3,1080,1920,360,640,nhwc",
-         ("bilinear_u8", "bicubic_u8")),      # RGB contiguous, little math
+         "RGB contiguous, little interpolation math"),
         ("L2", "1,4,1080,1920,540,960,nhwc",
-         ("bilinear_u8", "bicubic_u8")),      # RGBA contiguous, SIMD loads
+         "RGBA contiguous, SIMD loads"),
     ],
     # Gather-bound: non-contiguous access limited (large horizontal strides)
     "gather": [
-        ("G1", "1,1,1080,1920,360,640", ("bilinear_f32",)),          # out px maps to every ~3rd input px
-        ("G2", "1,3,1080,1920,224,224", ("bicubic_f32",)),          # wide horizontal span
+        ("G1", "1,1,1080,1920,360,640",
+         "out px maps to every ~3rd input px"),
+        ("G2", "1,3,1080,1920,224,224",
+         "wide horizontal span"),
         ("G3", "1,3,1080,1920,224,224,nhwc",
-         ("bilinear_u8", "bicubic_u8")),      # RGB address gaps: gather + repack
+         "RGB address gaps: gather + repack"),
         ("G4", "1,1,4096,4096,256,256",
-         ("bilinear_f32", "bicubic_f32")),    # ~16 px horizontal stride
+         "~16 px horizontal stride"),
     ],
     # Compute-bound: interpolation math limited (upscale)
     "compute": [
         ("C3", "1,4,128,128,512,512,nhwc",
-         ("bilinear_u8", "bicubic_u8")),      # fixed-point, round + saturate
-        ("C4", "1,1,128,128,512,512", ("bicubic_f32",)),
-        # weight computation + 16 taps per output px
+         "fixed-point round + saturate"),
+        ("C4", "1,1,128,128,512,512",
+         "bicubic weights + 16 taps per output px"),
     ],
 }
 
@@ -171,9 +176,9 @@ def main():
             print("\n" + "=" * 72)
             print(f"profile {name!r}: {PROFILE_DOCS[name]}")
             print("=" * 72)
-            for label, case, modes in PROFILE_CASES[name]:
-                print(f"\n[{label}]")
-                run_case(*parse_case(case), args.iters, modes)
+            for label, case, note in PROFILE_CASES[name]:
+                print(f"\n[{label}] {note}")
+                run_case(*parse_case(case), args.iters, ALL_MODES)
     else:
         if not args.case:
             raise SystemExit("nothing to run: pass --case or --profile")
