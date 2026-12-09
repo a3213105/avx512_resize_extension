@@ -88,8 +88,8 @@ check_prerequisites() {
     print_success "AVX-512BW: Available"
 
     # Check test scripts
-    if [ ! -f "tests/check_accuracy.py" ]; then
-        print_error "tests/check_accuracy.py not found"
+    if [ ! -f "scripts/check_accuracy.py" ]; then
+        print_error "scripts/check_accuracy.py not found"
         exit 1
     fi
     if [ ! -f "tests/bench_latency.py" ]; then
@@ -108,7 +108,7 @@ run_accuracy_test() {
     TOTAL_TESTS=$((TOTAL_TESTS + 1))
     print_info "Running: $name"
 
-    if $PYTHON_CMD tests/check_accuracy.py $args --tolerance $ACCURACY_TOLERANCE > "$TMP_LOG_DIR/accuracy_test_$$.log" 2>&1; then
+    if $PYTHON_CMD scripts/check_accuracy.py $args --tolerance $ACCURACY_TOLERANCE > "$TMP_LOG_DIR/accuracy_test_$$.log" 2>&1; then
         PASSED_TESTS=$((PASSED_TESTS + 1))
         print_success "$name - PASS"
         return 0

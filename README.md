@@ -47,7 +47,7 @@ The direct API supports `mode="bilinear_u8"` and `mode="bicubic_u8"` for the fix
 Run the existing accuracy suite:
 
 ```bash
-OMP_NUM_THREADS=4 python tests/check_accuracy.py --shape 2,3,128,128 --out 256 256
+OMP_NUM_THREADS=4 python scripts/check_accuracy.py --shape 2,3,128,128 --out 256 256
 ```
 
 It compares against float interpolation followed by conversion to `uint8`. Both modes pass all 5 existing cases with maximum byte difference 1. Additional matrices passed with maximum difference 1: 20 Bilinear cases, 28 Bicubic cases including NHWC C2, and 24 NHWC C3 V7 path/alignment cases. All RGB path variants match byte-for-byte.
@@ -55,8 +55,12 @@ It compares against float interpolation followed by conversion to `uint8`. Both 
 The original kernels follow float-reference conversion semantics and are not guaranteed to match PyTorch's direct uint8 path. The fixed-point kernels target the native PyTorch uint8 path for `antialias=False`; verify against the PyTorch version in use with:
 
 ```bash
-OMP_NUM_THREADS=4 python -m unittest discover -s tests -p test_all_integration.py -v
+./scripts/run_verification.sh
 ```
+
+This combines `scripts/verify_install.py` (import, CPU ISA, kernel accuracy
+and interception checks for all four kernels) with `scripts/check_accuracy.py`
+(per-channel error statistics, `--f32` / `--interception` included).
 
 ## Performance Snapshot
 
@@ -116,10 +120,10 @@ The extension provides a tool to find the optimal configuration for your specifi
 
 ```bash
 # Quick test (independent options only)
-./scripts/find_optimal_config.sh
+./tools/find_optimal_config.sh
 
 # Full combinatorial search (all option combinations)
-./scripts/find_optimal_config.sh --full-combinations
+./tools/find_optimal_config.sh --quick --modes bicubic_u8 bicubic_f32
 ```
 
 The search tests multiple tensor shapes and layouts with 1C, 4C, and 8C thread counts:

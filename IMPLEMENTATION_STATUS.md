@@ -19,7 +19,7 @@ Reference used by the existing suite:
 F.interpolate(input.float(), size=size, mode=mode, align_corners=align).to(torch.uint8)
 ```
 
-`OMP_NUM_THREADS=4 python tests/check_accuracy.py --shape 2,3,128,128 --out 256 256` passes both modes. Additional matrices passed with maximum byte difference 1: 20 Bilinear cases across supported layouts/channels, 28 Bicubic cases including NHWC C2, and 24 NHWC C3 V7 path/alignment cases that compare `cached`, `cached_nosplit`, and `legacy` byte-for-byte.
+`OMP_NUM_THREADS=4 python scripts/check_accuracy.py --shape 2,3,128,128 --out 256 256` passes both modes. Additional matrices passed with maximum byte difference 1: 20 Bilinear cases across supported layouts/channels, 28 Bicubic cases including NHWC C2, and 24 NHWC C3 V7 path/alignment cases that compare `cached`, `cached_nosplit`, and `legacy` byte-for-byte.
 
 The Bicubic output conversion intentionally follows the suite's float-to-uint8 cast behavior for overshoot values. PyTorch's direct uint8 Bicubic path uses a separate fixed-point implementation and can differ substantially; this extension does not currently promise bit-identical output to that direct uint8 kernel.
 
@@ -53,6 +53,6 @@ Direct Bilinear calls accept `rgb_path="cached"` (default), `"cached_nosplit"`, 
 
 ```bash
 python setup.py build_ext --inplace
-OMP_NUM_THREADS=4 python tests/check_accuracy.py --shape 2,3,128,128 --out 256 256
+OMP_NUM_THREADS=4 python scripts/check_accuracy.py --shape 2,3,128,128 --out 256 256
 OMP_NUM_THREADS=4 python tests/bench_latency.py --case 2,3,128,128,256,256 --iters 100
 ```

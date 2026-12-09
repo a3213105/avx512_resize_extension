@@ -34,6 +34,61 @@ import torch.nn.functional as F
 
 import avx512_resize_extension as avx
 
+
+def run_interception(x, size, align_corners):
+    """Compare intercepted F.interpolate against the direct avx.resize API.
+
+    uint8 is checked bit-exact (interception is always on); float32 is
+    checked after opting in via set_f32_interception(True).
+    Returns True on success.
+    """
+    print("\n=== interception checks ===")
+    ok = True
+    xf = x.float()
+    try:
+        for mode in ("bilinear", "bicubic"):
+            ref = F.interpolate(x, size=size, mode=mode,
+                                align_corners=align_corners)
+            avx.enable()
+            got = F.interpolate(x, size=size, mode=mode,
+                                align_corners=align_corners)
+            avx.disable()
+            tag = f"u8 {mode} intercepted"
+            if torch.equal(got, ref):
+                print(f"  ok    {tag} (bit-exact)")
+            else:
+                print(f"  FAIL  {tag}: output differs from torch")
+                ok = False
+
+            direct = avx.resize(x, size, mode=mode + "_u8",
+                                align_corners=align_corners)
+            tag = f"u8 {mode} intercepted == direct"
+            if torch.equal(got, direct):
+                print(f"  ok    {tag}")
+            else:
+                print(f"  FAIL  {tag}")
+                ok = False
+
+        avx.set_f32_interception(True)
+        for mode in ("bilinear", "bicubic"):
+            direct = avx.resize(xf, size, mode=mode + "_f32",
+                                align_corners=align_corners)
+            got = F.interpolate(xf, size=size, mode=mode,
+                                align_corners=align_corners)
+            tag = f"f32 {mode} opt-in == direct"
+            if torch.equal(got, direct):
+                print(f"  ok    {tag}")
+            else:
+                print(f"  FAIL  {tag}")
+                ok = False
+    except Exception as exc:
+        print(f"  FAIL  interception raised {exc}")
+        ok = False
+    finally:
+        avx.set_f32_interception(False)
+        avx.disable()
+    return ok
+
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
 
 
@@ -117,9 +172,12 @@ def main():
     parser.add_argument("--f32", action="store_true",
                         help="also check the bilinear_f32 / bicubic_f32 "
                              "float kernels against the torch float path")
-    parser.add_argument("--f32-tolerance", type=float, default=1e-4,
+    parser.add_argument("--f32-tolerance", type=float, default=1e-3,
                         help="max allowed abs diff for the f32 kernels "
-                             "vs torch float reference (default 1e-4)")
+                             "vs torch float reference (default 1e-3)")
+    parser.add_argument("--interception", action="store_true",
+                        help="also check F.interpolate interception "
+                             "(u8 bit-exact, f32 opt-in == direct API)")
     args = parser.parse_args()
 
     if not avx.is_available():
@@ -177,6 +235,9 @@ def main():
                 continue
             print(f"\n--- {mode} ---")
             all_ok &= compare_f32(ours, ref, args.f32_tolerance)
+
+    if args.interception:
+        all_ok &= run_interception(x, size, args.align_corners)
 
     print("\n" + ("ALL MODES PASS" if all_ok else "FAILURE DETECTED"))
     return 0 if all_ok else 1

@@ -1,15 +1,16 @@
 #!/bin/bash
-# Find the optimal AVX-512 uint8 (u8) resize configuration.
+# Find the optimal AVX-512 resize configuration for all four kernels
+# (bilinear_u8 / bicubic_u8 / bilinear_f32 / bicubic_f32).
 #
 # The OpenMP pool is fixed by OMP_NUM_THREADS at process start, so this wrapper
 # launches one subprocess per thread count and appends the results into a single
 # cumulative CSV + combined summary.
 #
 # Usage:
-#   ./find_optimal_config.sh                          # all cases, threads 1 and 8
-#   ./find_optimal_config.sh --quick                  # small representative subset
-#   ./find_optimal_config.sh --threads "1 4 8"        # custom thread counts
-#   ./find_optimal_config.sh --iters 30 --warmup 5
+#   ./tools/find_optimal_config.sh                          # all cases, threads 1 and 8
+#   ./tools/find_optimal_config.sh --quick                  # small representative subset
+#   ./tools/find_optimal_config.sh --threads "1 4 8"        # custom thread counts
+#   ./tools/find_optimal_config.sh --iters 30 --warmup 5
 
 set -e
 
@@ -36,7 +37,7 @@ SUMMARY_OUT="$RESULTS_DIR/optimal_all_summary.txt"
 
 # Parse arguments
 THREADS="1 8"
-MODES="bilinear bicubic bilinear_u8 bicubic_u8"
+MODES="bilinear_u8 bicubic_u8 bilinear_f32 bicubic_f32"
 QUICK=false
 ITERS=""
 WARMUP=""
@@ -48,7 +49,7 @@ while [[ $# -gt 0 ]]; do
         --iters) ITERS="$2"; shift 2 ;;
         --warmup) WARMUP="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--quick] [--threads '1 4 8'] [--modes 'bilinear bicubic bilinear_u8 bicubic_u8'] [--iters N] [--warmup N]"
+            echo "Usage: $0 [--quick] [--threads '1 4 8'] [--modes 'bilinear_u8 bicubic_u8 bilinear_f32 bicubic_f32'] [--iters N] [--warmup N]"
             exit 0 ;;
         *)
             echo "Unknown option: $1"
@@ -57,7 +58,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 echo "========================================"
-echo "AVX-512 Resize (f32 + u8) Optimization Search"
+echo "AVX-512 Resize (u8 + f32) Optimization Search"
 echo "========================================"
 echo ""
 echo -e "${BLUE}Thread counts : ${THREADS}${NC}"
