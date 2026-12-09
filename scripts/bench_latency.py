@@ -14,13 +14,21 @@ also pre-builds the resize plan), tensors are pre-materialized, and the clock
 wraps only the resize op itself.
 
 Usage:
-    python tests/bench_latency.py --case 16,3,720,1280,1080,1920 --iters 100
-    python tests/bench_latency.py --case 16,3,1080,1920,540,960,nhwc
-    python tests/bench_latency.py \
+    python scripts/bench_latency.py --case 16,3,720,1280,1080,1920 --iters 100
+    python scripts/bench_latency.py --case 16,3,1080,1920,540,960,nhwc
+    python scripts/bench_latency.py \
         --case 16,3,720,1280,1080,1920,nhwc \
         --case 16,3,1080,1920,540,960,nhwc \
         --case 16,1,720,1280,1080,1920 \
         --iters 200 --modes bilinear_u8 bicubic_u8
+
+Micro-architectural profiles (--profile): hand-picked cases grouped by the
+expected bottleneck so kernel path choices can be compared per class:
+    load    - contiguous NHWC loads dominate (little interpolation math)
+    gather  - non-contiguous access: large horizontal sample strides force
+              gathers / data reshuffling
+    compute - heavy per-pixel interpolation work (upscale, weights, rounding,
+              saturation) dominates memory traffic
 """
 
 import argparse
@@ -34,6 +42,42 @@ import torch
 import torch.nn.functional as F
 
 import avx512_resize_extension as avx
+
+# (label, case, modes) - case is N,C,HIN,WIN,HOUT,WOUT[,nchw|nhwc]
+PROFILE_CASES = {
+    # Load-bound: contiguous data loading limited (NHWC RGB(A) streams)
+    "load": [
+        ("L1", "1,3,1080,1920,360,640,nhwc",
+         ("bilinear_u8", "bicubic_u8")),      # RGB contiguous, little math
+        ("L2", "1,4,1080,1920,540,960,nhwc",
+         ("bilinear_u8", "bicubic_u8")),      # RGBA contiguous, SIMD loads
+    ],
+    # Gather-bound: non-contiguous access limited (large horizontal strides)
+    "gather": [
+        ("G1", "1,1,1080,1920,360,640", ("bilinear_f32",)),          # out px maps to every ~3rd input px
+        ("G2", "1,3,1080,1920,224,224", ("bicubic_f32",)),          # wide horizontal span
+        ("G3", "1,3,1080,1920,224,224,nhwc",
+         ("bilinear_u8", "bicubic_u8")),      # RGB address gaps: gather + repack
+        ("G4", "1,1,4096,4096,256,256",
+         ("bilinear_f32", "bicubic_f32")),    # ~16 px horizontal stride
+    ],
+    # Compute-bound: interpolation math limited (upscale)
+    "compute": [
+        ("C3", "1,4,128,128,512,512,nhwc",
+         ("bilinear_u8", "bicubic_u8")),      # fixed-point, round + saturate
+        ("C4", "1,1,128,128,512,512", ("bicubic_f32",)),
+        # weight computation + 16 taps per output px
+    ],
+}
+
+PROFILE_DOCS = {
+    "load": "Load-bound: contiguous data loading limited "
+            "(NHWC RGB(A) streams, little interpolation math)",
+    "gather": "Gather-bound: non-contiguous access limited "
+              "(large horizontal sample strides force gathers)",
+    "compute": "Compute-bound: interpolation math limited "
+               "(upscale, weights, rounding/saturation)",
+}
 
 
 def bench(fn, iters):
@@ -99,9 +143,14 @@ def parse_case(text):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--case", action="append", required=True,
+    parser.add_argument("--case", action="append",
                         metavar="N,C,HIN,WIN,HOUT,WOUT[,nchw|nhwc]",
                         help="one comma-separated case per --case flag, repeatable")
+    parser.add_argument("--profile", action="append", metavar="NAME",
+                        choices=sorted(PROFILE_CASES),
+                        help="run a named micro-arch profile "
+                             f"({', '.join(sorted(PROFILE_CASES))}); repeatable, "
+                             "cannot be combined with --case/--modes")
     parser.add_argument("--iters", type=int, default=100,
                         help="timed iterations per variant (default 100)")
     parser.add_argument("--modes", nargs="+", default=["bilinear_u8"],
@@ -111,11 +160,27 @@ def main():
 
     if not avx.is_available():
         raise SystemExit("AVX-512 extension not available on this machine. "
-                         "Run tests/verify_install.py first.")
-    print(f"extension: {avx.get_version()}   iters: {args.iters}   "
-          f"torch threads: {torch.get_num_threads()}")
-    for text in args.case:
-        run_case(*parse_case(text), args.iters, args.modes)
+                         "Run scripts/verify_install.py first.")
+
+    if args.profile:
+        if args.case or ("--modes" in sys.argv):
+            raise SystemExit("--profile cannot be combined with --case/--modes")
+        print(f"extension: {avx.get_version()}   iters: {args.iters}   "
+              f"torch threads: {torch.get_num_threads()}")
+        for name in args.profile:
+            print("\n" + "=" * 72)
+            print(f"profile {name!r}: {PROFILE_DOCS[name]}")
+            print("=" * 72)
+            for label, case, modes in PROFILE_CASES[name]:
+                print(f"\n[{label}]")
+                run_case(*parse_case(case), args.iters, modes)
+    else:
+        if not args.case:
+            raise SystemExit("nothing to run: pass --case or --profile")
+        print(f"extension: {avx.get_version()}   iters: {args.iters}   "
+              f"torch threads: {torch.get_num_threads()}")
+        for text in args.case:
+            run_case(*parse_case(text), args.iters, args.modes)
     print()
 
 
