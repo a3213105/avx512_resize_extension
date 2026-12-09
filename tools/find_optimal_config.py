@@ -221,7 +221,7 @@ def _apply_bicubic_f32(entry):
 # ---------------------------------------------------------------------------
 # Benchmarking
 # ---------------------------------------------------------------------------
-def run_case(case, args, multi_thread, writer):
+def run_case(case, args, multi_thread, writer, modes):
     case_name, n, c, h_in, w_in, h_out, w_out, layout = case
     torch.manual_seed(0)
     x_u8 = torch.randint(0, 256, (n, c, h_in, w_in), dtype=torch.uint8)
@@ -244,7 +244,7 @@ def run_case(case, args, multi_thread, writer):
     }
 
     prev_mode = None
-    for mode in args.modes:
+    for mode in modes:
         kind = mode.split("_")[-1]          # u8 | f32
         t_mode = mode.split("_")[0]         # bilinear_u8 -> bilinear (torch)
         x = inputs[kind]
@@ -359,14 +359,15 @@ def main():
                                                     os.cpu_count() or 1)),
                         help="CSV thread label (actual threads via OMP_NUM_THREADS)")
     parser.add_argument("--shard-count", type=int, default=1,
-                        help="Number of case shards (parallel instances split "
-                             "the case list by round-robin)")
+                        help="Number of shards (parallel instances split the "
+                             "(case, mode) work units by load-balanced LPT "
+                             "packing)")
     parser.add_argument("--shard-index", type=int, default=0,
                         help="This instance's shard index in [0, shard_count)")
     parser.add_argument("--list-shard-count", action="store_true",
-                        help="Print the number of cases (the max shard count) "
-                             "and exit; used by the parallel wrapper to decide "
-                             "how many workers to launch")
+                        help="Print the number of (case, mode) work units "
+                             "(the max shard count); used by the parallel "
+                             "wrapper to decide how many workers to launch")
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--csv-out", type=str, default=None,
@@ -384,7 +385,12 @@ def main():
 
     results_dir = Path(args.results_dir)
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-    results_dir = results_dir / f"optimal_config_{run_id}"
+    if args.csv_out:
+        # Parallel workers append into the parent-supplied CSV; avoid
+        # nesting extra timestamped dirs inside the parent run directory.
+        results_dir = results_dir
+    else:
+        results_dir = results_dir / f"optimal_config_{run_id}"
     results_dir.mkdir(parents=True, exist_ok=True)
     results_file = Path(args.csv_out) if args.csv_out \
         else results_dir / f"optimal_{run_id}.csv"
@@ -394,7 +400,6 @@ def main():
                   or results_file.stat().st_size == 0) \
         and not args.no_header
 
-    multi_thread = args.threads > 1
     if args.profile:
         # Profile entries are bench strings "N,C,HIN,WIN,HOUT,WOUT[,layout]";
         # turn each into a named case tuple (profiles may hold geometries that
@@ -415,15 +420,52 @@ def main():
         cases = QUICK_CASES if args.quick else TEST_CASES
 
     if args.list_shard_count:
-        print(len(cases))
+        print(len(cases) * len(args.modes))
         return
 
-    # Round-robin shard of the case list for parallel instances.
+    # ------------------------------------------------------------------
+    # Shard the (case, mode) work units. Units are eagerly weighted by
+    # their combo count (the dominant cost) and assigned longest-first to
+    # shards (LPT bin packing), so the huge bicubic_f32 units spread out
+    # and every instance gets a similar total workload.
+    # ------------------------------------------------------------------
+    multi_thread = args.threads > 1
+
+    def sweep_len(mode):
+        s = {
+            "bilinear_u8": bilinear_u8_sweep(multi_thread),
+            "bicubic_u8": bicubic_u8_sweep(multi_thread),
+            "bilinear_f32": bilinear_f32_sweep(multi_thread),
+            "bicubic_f32": bicubic_f32_sweep(multi_thread),
+        }[mode]
+        # MT-only knobs are skipped in 1-thread runs; discount them.
+        if multi_thread:
+            return len(s) - 1
+        return sum(1 for entry in s[1:]
+                   if not any(n in MT_ONLY
+                              for n, _ in (entry if isinstance(entry, list)
+                                           else ())))
+
+    units = [(case, mode) for case in cases for mode in args.modes]
+    units.sort(key=lambda cm: sweep_len(cm[1]), reverse=True)
+
+    shards = [[] for _ in range(max(1, args.shard_count))]
+    for i, unit in enumerate(units):
+        shards[i % len(shards)].append(unit)
+
     if args.shard_count > 1:
-        cases = cases[args.shard_index::args.shard_count]
-        if not cases:
+        my_units = shards[args.shard_index]
+        if not my_units:
             raise SystemExit(f"--shard-index {args.shard_index} selects no "
-                             f"cases with shard-count {args.shard_count}")
+                             f"work units with shard-count {args.shard_count}")
+    else:
+        my_units = units
+
+    # Per-case modes for this instance.
+    modes_of = {}
+    for case, mode in my_units:
+        modes_of.setdefault(case, []).append(mode)
+    cases = list(modes_of)
 
     print("=" * 64)
     print("AVX-512 Resize Optimization Search")
@@ -434,7 +476,8 @@ def main():
     print(f"  OMP threads       : {args.threads}")
     if args.shard_count > 1:
         print(f"  shard             : {args.shard_index + 1}/{args.shard_count} "
-              f"({len(cases)} cases)")
+              f"({len(shards[args.shard_index])} of {len(units)} "
+              f"(case, mode) units)")
     print(f"  modes             : {args.modes}")
     print(f"  iters / warmup    : {args.iters} / {args.warmup}")
     print(f"  cases             : {len(cases)}")
@@ -450,9 +493,10 @@ def main():
 
     # Drive every option explicitly: turn off the per-shape auto-configs (so
     # they never overwrite the option being measured).
-    if any(m.endswith("_u8") for m in args.modes):
+    my_modes = sorted({mode for modes in modes_of.values() for mode in modes})
+    if any(m.endswith("_u8") for m in my_modes):
         avx.set_u8_auto_config(False)
-    if "bicubic_f32" in args.modes:
+    if "bicubic_f32" in my_modes:
         avx.set_bicubic_f32_auto_config(False)
 
     if not args.summarize_only:
@@ -462,14 +506,14 @@ def main():
                 writer.writerow(CSV_HEADER)
             for i, case in enumerate(cases, 1):
                 print(f"[{i:3d}/{len(cases)}] {case[0]:28s} ... ", end="", flush=True)
-                run_case(case, args, multi_thread, writer)
+                run_case(case, args, multi_thread, writer, modes_of[case])
                 print("ok")
 
     generate_summary(results_file, summary_file)
 
     # Restore production auto-config state before exiting.
     avx.set_u8_auto_config(True)
-    if "bicubic_f32" in args.modes:
+    if "bicubic_f32" in my_modes:
         avx.set_bicubic_f32_auto_config(True)
 
     print("\nSaved:")

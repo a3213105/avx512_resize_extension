@@ -232,19 +232,20 @@ run_group() {
 for t in $THREADS; do
     [[ "$t" -lt 1 ]] && die "thread count must be >= 1"
 
-    # Number of cases for this thread count (bounds the useful shard count;
-    # multi-thread-only options are skipped in 1T runs, so query each count).
+    # Number of (case, mode) work units for this thread count (bounds the
+    # useful shard count; the python side packs units LPT-style per shard).
     n_cases=$($PYTHON_CMD "$SCRIPT_DIR/find_optimal_config.py" \
-        --threads "$t" --list-shard-count ${PROFILES[@]+"${PROFILES[@]}"} \
+        --threads "$t" --modes $MODES \
+        --list-shard-count ${PROFILES[@]+"${PROFILES[@]}"} \
         $([[ "$QUICK" = true && ${#PROFILES[@]} -eq 0 ]] && echo --quick))
-    [[ -z "$n_cases" ]] && die "cannot determine case count for threads=$t"
+    [[ -z "$n_cases" ]] && die "cannot determine unit count for threads=$t"
 
     n_groups=$(( N_CPUS / t ))
     [[ "$n_groups" -lt 1 ]] && die "not enough usable CPUs (${N_CPUS}) for a ${t}-thread group"
     [[ "$n_groups" -gt "$n_cases" ]] && n_groups=$n_cases
     [[ -n "$JOBS" && "$n_groups" -gt "$JOBS" ]] && n_groups=$JOBS
 
-    echo -e "${YELLOW}=== threads=${t} : ${n_groups} parallel group(s) x ${t} cpus, ${n_cases} cases round-robin ===${NC}"
+    echo -e "${YELLOW}=== threads=${t} : ${n_groups} parallel group(s) x ${t} cpus, ${n_cases} (case,mode) units LPT-sharded ===${NC}"
 
     # Consecutive chunks of t cpus: group g gets cpus [g*t, (g+1)*t).
     read -ra IDArr <<< "$CPU_IDS"
