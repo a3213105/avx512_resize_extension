@@ -31,6 +31,7 @@ import os
 import csv
 import time
 import argparse
+import itertools
 from datetime import datetime
 from pathlib import Path
 
@@ -62,18 +63,17 @@ MODULE_OF_MODE = {
 BILINEAR_U8_DEFAULT_OPT_FLAG = 3                 # V16 | H16
 BILINEAR_U8_DEFAULT_MIN_PAR = 16384
 
-BICUBIC_U8_DEFAULTS = {
-    "vbmi": -1,
-    "vnni": -1,            # auto -> off on CPUs without VNNI
-    "window": -1,
-    "permute": -1,
-    "permute_split": -1,
-    "two_phase": -1,
-    "plan_cache": -1,
-    "min_work_per_thread": 32768,
+# bicubic_u8 full Cartesian sweep space: every combination is measured.
+# 3*3*3*3*4*3 = 972 combos per (case, threads).
+BICUBIC_U8_VALUES = {
+    "vbmi": (-1, 0, 1),
+    "pack64": (-1, 0, 1),
+    "pad_lines": (-1, 0, 1),
+    "plan_cache": (-1, 0, 1),
+    "tile_pixels": (0, 64, 128, 256),
+    "min_work_per_thread": (0, 32768, 65536),
 }
-
-BICUBIC_F32_DEFAULTS = {
+BICUBIC_U8_DEFAULTS = {
     "vbmi": -1,
     "pack64": -1,
     "pad_lines": -1,
@@ -82,7 +82,21 @@ BICUBIC_F32_DEFAULTS = {
     "min_work_per_thread": 32768,
 }
 
+# bicubic_f32 (v0.5.0) full Cartesian sweep space: adds "nhwc_fast" on top of
+# the u8 option set. 2*3*3*3*3*4*3 = 1944 combos per (case, threads).
+BICUBIC_F32_VALUES = {
+    "nhwc_fast": (-1, 0),
+    **BICUBIC_U8_VALUES,
+}
+BICUBIC_F32_DEFAULTS = {
+    "nhwc_fast": -1,
+    **BICUBIC_U8_DEFAULTS,
+}
+
+# bilinear_f32: opt_flag (0..3) x rgb_path (3 paths) = 12 combos.
 F32_RGB_PATHS = ("cached", "cached_nosplit", "legacy")
+F32_OPT_FLAGS = (0, 1, 2, 3)
+BILINEAR_F32_DEFAULT_OPT_FLAG = 3
 
 # Multi-threading-only knobs (no-op for a single thread: skipped there).
 MT_ONLY = {"min_parallel_bytes", "min_work_per_thread", "two_phase"}
@@ -97,43 +111,51 @@ CSV_HEADER = [
 TORCH_FALLBACK_SOURCE = "torch_fallback(1.0x)"
 
 
+# Sweep format: one entry per configuration. Each entry is a list of
+# (option_name, option_value) pairs applied together; a single-pair list
+# means one option at a time, longer lists are Cartesian combos. The
+# sentinel ("default", None) pairs is the all-defaults baseline row.
+
+
 def bilinear_u8_sweep(multi_thread):
-    sweep = [("default", None)] + [("opt_flag", f) for f in (0, 1, 2, 3)]
+    sweep = [("default", None)] + [[("opt_flag", f)] for f in (0, 1, 2, 3)]
     if multi_thread:
-        sweep += [("min_parallel_bytes", m)
+        sweep += [[("min_parallel_bytes", m)]
                   for m in (0, 16384, 65536, 262144)]
     return sweep
 
 
 def bicubic_u8_sweep(multi_thread):
-    sweep = [("default", None),
-             ("vbmi", 0), ("window", 0), ("permute", 0),
-             ("permute_split", 0), ("plan_cache", 0)]
-    if multi_thread:
-        sweep += [("two_phase", 0), ("two_phase", 1),
-                  ("min_work_per_thread", 0),
-                  ("min_work_per_thread", 65536),
-                  ("min_work_per_thread", 262144)]
-    return sweep
+    # Full Cartesian over BICUBIC_U8_VALUES: 972 combos per (case, threads).
+    names = list(BICUBIC_U8_VALUES)
+    combos = [list(zip(names, values))
+              for values in itertools.product(*BICUBIC_U8_VALUES.values())]
+    return [("default", None)] + combos
 
 
 def bilinear_f32_sweep(multi_thread):
-    sweep = [("default", None)] + [("opt_flag", f) for f in (0, 1, 2, 3)]
-    sweep += [("rgb_path", p) for p in F32_RGB_PATHS]
+    # Full Cartesian: opt_flag (0..3) x rgb_path (3 paths) = 12 combos.
+    sweep = [("default", None)]
+    for f in F32_OPT_FLAGS:
+        for p in F32_RGB_PATHS:
+            sweep.append([("opt_flag", f), ("rgb_path", p)])
     return sweep
 
 
 def bicubic_f32_sweep(multi_thread):
-    sweep = [("default", None),
-             ("vbmi", 0), ("vbmi", 1),
-             ("pack64", 0), ("pack64", 1),
-             ("pad_lines", 0), ("pad_lines", 1),
-             ("plan_cache", 0),
-             ("tile_pixels", 0), ("tile_pixels", 64), ("tile_pixels", 128)]
-    if multi_thread:
-        sweep += [("min_work_per_thread", 0),
-                  ("min_work_per_thread", 262144)]
-    return sweep
+    # Full Cartesian over BICUBIC_F32_VALUES: 1944 combos per (case, threads).
+    names = list(BICUBIC_F32_VALUES)
+    combos = [list(zip(names, values))
+              for values in itertools.product(*BICUBIC_F32_VALUES.values())]
+    return [("default", None)] + combos
+
+
+def _combo_label(entry):
+    """(option_name, option_value) columns for a sweep entry."""
+    if entry == ("default", None):
+        return "default", ""
+    return ("+".join(name for name, _ in entry),
+            ",".join(f"{n}={v}" for n, v in entry))
 
 
 # ---------------------------------------------------------------------------
@@ -163,38 +185,36 @@ def _torch_baseline_ms(x, size, t_mode, warmup, iters):
 # ---------------------------------------------------------------------------
 # Option application (one option at a time; persistent globals are reset)
 # ---------------------------------------------------------------------------
-def _apply_bilinear_u8(opt_name, opt_value):
-    flag = (opt_value if opt_name == "opt_flag"
-            else BILINEAR_U8_DEFAULT_OPT_FLAG)
-    mpb = (opt_value if opt_name == "min_parallel_bytes"
-           else BILINEAR_U8_DEFAULT_MIN_PAR)
+def _apply_bilinear_u8(entry):
+    opt = dict(entry) if isinstance(entry, list) else {}
+    flag = opt.get("opt_flag", BILINEAR_U8_DEFAULT_OPT_FLAG)
+    mpb = opt.get("min_parallel_bytes", BILINEAR_U8_DEFAULT_MIN_PAR)
     avx.set_u8_bilinear_flags(flag)
     avx.set_u8_bilinear_min_parallel_bytes(mpb)
+    return {}
 
 
-def _apply_bicubic_u8(opt_name, opt_value):
+def _apply_bicubic_u8(entry):
     for name, value in BICUBIC_U8_DEFAULTS.items():
         avx.set_u8_bicubic_option(name, value)
-    if opt_value is not None:
-        avx.set_u8_bicubic_option(opt_name, opt_value)
+    for name, value in (entry if isinstance(entry, list) else []):
+        avx.set_u8_bicubic_option(name, value)
     return {}
 
 
-def _apply_bilinear_f32(opt_name, opt_value):
-    flag = (opt_value if opt_name == "opt_flag"
-            else BILINEAR_U8_DEFAULT_OPT_FLAG)
+def _apply_bilinear_f32(entry):
+    opt = dict(entry) if isinstance(entry, list) else {}
+    flag = opt.get("opt_flag", BILINEAR_F32_DEFAULT_OPT_FLAG)
     avx.set_bilinear_f32_opt_flags(flag)
     # rgb_path is a per-call argument, returned for the benchmark call.
-    if opt_name == "rgb_path":
-        return {"rgb_path": opt_value}
-    return {}
+    return {"rgb_path": opt.get("rgb_path", "cached")}
 
 
-def _apply_bicubic_f32(opt_name, opt_value):
+def _apply_bicubic_f32(entry):
     for name, value in BICUBIC_F32_DEFAULTS.items():
         avx.set_bicubic_f32_option(name, value)
-    if opt_value is not None:
-        avx.set_bicubic_f32_option(opt_name, opt_value)
+    for name, value in (entry if isinstance(entry, list) else []):
+        avx.set_bicubic_f32_option(name, value)
     return {}
 
 
@@ -223,6 +243,7 @@ def run_case(case, args, multi_thread, writer):
         "bicubic_f32": bicubic_f32_sweep(multi_thread),
     }
 
+    prev_mode = None
     for mode in args.modes:
         kind = mode.split("_")[-1]          # u8 | f32
         t_mode = mode.split("_")[0]         # bilinear_u8 -> bilinear (torch)
@@ -230,11 +251,19 @@ def run_case(case, args, multi_thread, writer):
         torch_ref = _torch_baseline_ms(x, size, t_mode, args.warmup,
                                        args.iters)
 
-        for opt_name, opt_value in sweeps[mode]:
-            if opt_name in MT_ONLY and not multi_thread:
+        if mode != prev_mode:
+            n_opts = len(sweeps[mode]) - 1
+            print(f"    {mode}: {n_opts} combo(s)", flush=True)
+            prev_mode = mode
+
+        for entry in sweeps[mode]:
+            opt_name, opt_value = _combo_label(entry)
+            if any(name in MT_ONLY for name, _ in
+                   (entry if entry != ("default", None) else ())) \
+                    and not multi_thread:
                 continue
 
-            call_kwargs = apply[mode](opt_name, opt_value)
+            call_kwargs = apply[mode](entry)
 
             try:
                 ams, p95 = _time_fn(
