@@ -1,12 +1,23 @@
 #!/bin/bash
-# Find optimal optimization configuration for AVX-512 resize extension
-# Tests rgb_path, bilinear opt_flags, and bicubic options to find best performance
+# Find the optimal AVX-512 uint8 (u8) resize configuration.
+#
+# The OpenMP pool is fixed by OMP_NUM_THREADS at process start, so this wrapper
+# launches one subprocess per thread count and appends the results into a single
+# cumulative CSV + combined summary.
+#
+# Usage:
+#   ./find_optimal_config.sh                          # all cases, threads 1 and 8
+#   ./find_optimal_config.sh --quick                  # small representative subset
+#   ./find_optimal_config.sh --threads "1 4 8"        # custom thread counts
+#   ./find_optimal_config.sh --iters 30 --warmup 5
 
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_ROOT"
+
+PYTHON_CMD=${PYTHON_CMD:-$(command -v python3 || command -v python)}
 
 # Colors
 RED='\033[0;31m'
@@ -18,53 +29,72 @@ NC='\033[0m' # No Color
 # Results directory
 RESULTS_DIR="$PROJECT_ROOT/results/optimal_config"
 mkdir -p "$RESULTS_DIR"
+CSV_OUT="$RESULTS_DIR/optimal_all.csv"
+SUMMARY_OUT="$RESULTS_DIR/optimal_all_summary.txt"
 
 # Parse arguments
-FULL_COMBINATIONS=false
+THREADS="1 8"
+MODES="bilinear bicubic bilinear_u8 bicubic_u8"
+QUICK=false
+ITERS=""
+WARMUP=""
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --full-combinations)
-            FULL_COMBINATIONS=true
-            shift
-            ;;
+        --quick) QUICK=true; shift ;;
+        --threads) THREADS="$2"; shift 2 ;;
+        --modes) MODES="$2"; shift 2 ;;
+        --iters) ITERS="$2"; shift 2 ;;
+        --warmup) WARMUP="$2"; shift 2 ;;
+        -h|--help)
+            echo "Usage: $0 [--quick] [--threads '1 4 8'] [--modes 'bilinear bicubic bilinear_u8 bicubic_u8'] [--iters N] [--warmup N]"
+            exit 0 ;;
         *)
             echo "Unknown option: $1"
-            echo "Usage: $0 [--full-combinations]"
-            echo "  --full-combinations: Test all combinations of bicubic options (144 tests per case)"
-            exit 1
-            ;;
+            exit 1 ;;
     esac
 done
 
 echo "========================================"
-echo "AVX-512 Resize Optimization Search"
+echo "AVX-512 Resize (f32 + u8) Optimization Search"
 echo "========================================"
 echo ""
+echo -e "${BLUE}Thread counts : ${THREADS}${NC}"
+echo -e "${BLUE}Modes         : ${MODES}${NC}"
+echo -e "${BLUE}Mode          : $( [ "$QUICK" = true ] && echo quick || echo all ) cases${NC}"
+echo ""
 
-# Check prerequisites
-if ! python -c "import torch" 2>/dev/null; then
+# Prerequisites
+if ! $PYTHON_CMD -c "import torch" 2>/dev/null; then
     echo -e "${RED}Error: PyTorch not found${NC}"
     exit 1
 fi
-
-if ! python -c "import avx512_resize_extension as avx" 2>/dev/null; then
-    echo -e "${RED}Error: AVX-512 extension not found${NC}"
+if ! $PYTHON_CMD -c "import avx512_resize_extension as avx" 2>/dev/null; then
+    echo -e "${RED}Error: AVX-512 extension not found (build it first)${NC}"
     exit 1
 fi
-
 echo -e "${GREEN}✓ Prerequisites checked${NC}"
 echo ""
 
-# Run Python script
-if [ "$FULL_COMBINATIONS" = true ]; then
-    echo -e "${YELLOW}Running with full bicubic combinations (144 tests per case)${NC}"
+# Fresh cumulative result set for this run.
+rm -f "$CSV_OUT" "$SUMMARY_OUT"
+
+# Build the extra python args.
+PY_ARGS=(--csv-out "$CSV_OUT" --summary-out "$SUMMARY_OUT" --modes $MODES)
+[ "$QUICK" = true ] && PY_ARGS+=(--quick)
+[ -n "$ITERS" ] && PY_ARGS+=(--iters "$ITERS")
+[ -n "$WARMUP" ] && PY_ARGS+=(--warmup "$WARMUP")
+
+# Run one subprocess per thread count, appending into the same CSV.
+for t in $THREADS; do
+    echo -e "${YELLOW}=== Launching OMP_NUM_THREADS=$t ===${NC}"
+    OMP_NUM_THREADS="$t" $PYTHON_CMD "$SCRIPT_DIR/find_optimal_config.py" \
+        --results-dir "$RESULTS_DIR" --threads "$t" "${PY_ARGS[@]}"
     echo ""
-    python "$SCRIPT_DIR/find_optimal_config.py" --results-dir "$RESULTS_DIR" --full-combinations
-else
-    python "$SCRIPT_DIR/find_optimal_config.py" --results-dir "$RESULTS_DIR"
-fi
+done
 
 echo ""
 echo -e "${GREEN}========================================"
 echo "Optimization search completed!"
 echo "========================================${NC}"
+echo "  CSV     : $CSV_OUT"
+echo "  Summary : $SUMMARY_OUT"

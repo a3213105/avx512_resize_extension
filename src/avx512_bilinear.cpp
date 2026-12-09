@@ -625,7 +625,8 @@ int64_t compute_row_stride(int64_t cols) {
 }
 
 ResizePlan build_resize_plan(
-    const ResizeKey& key, int64_t height_in, int64_t width_in, double scale_h, double scale_w) {
+    const ResizeKey& key, int64_t height_in, int64_t width_in, double scale_h, double scale_w,
+    float scale_h_f, float scale_w_f) {
     const int64_t channels = key.channels;
     const int64_t height_out = key.h_out;
     const int64_t width_out = key.w_out;
@@ -650,15 +651,17 @@ ResizePlan build_resize_plan(
         const int64_t valid_work = std::min(work, lookup_work - 1);
         const int64_t x = rgba_pixels ? valid_work : (channels_last ? valid_work / channels : valid_work);
         const int64_t channel = channels_last && !rgba_pixels ? valid_work % channels : 0;
-        const double source = align_corners
-            ? static_cast<double>(x) * scale_w
-            : std::max((static_cast<double>(x) + 0.5) * scale_w - 0.5, 0.0);
-        const double floor_source = std::floor(source);
+        // torch float pipeline: area_pixel_compute_source_index<float> with the
+        // linear-mode negative clamp; float source/floor gives bit-exact weights.
+        const float source = align_corners
+            ? static_cast<float>(x) * scale_w_f
+            : std::max((static_cast<float>(x) + 0.5f) * scale_w_f - 0.5f, 0.0f);
+        const float floor_source = std::floor(source);
         const int64_t left = std::clamp(static_cast<int64_t>(floor_source), int64_t{0}, width_in - 1);
         const int64_t right = std::min(left + 1, width_in - 1);
         const int64_t left_byte = channels_last ? left * channels + channel : left;
         const int64_t right_byte = channels_last ? right * channels + channel : right;
-        const float weight_right = static_cast<float>(source - floor_source);
+        const float weight_right = source - floor_source;
         plan.x_lookup.left_byte[work] = left_byte;
         plan.x_lookup.right_byte[work] = right_byte;
         plan.x_lookup.left_dword[work] = static_cast<int32_t>(left_byte / 4);
@@ -692,13 +695,13 @@ ResizePlan build_resize_plan(
     plan.weight_top.resize(static_cast<size_t>(height_out));
     plan.weight_bottom.resize(static_cast<size_t>(height_out));
     for (int64_t y = 0; y < height_out; ++y) {
-        const double source = align_corners
-            ? static_cast<double>(y) * scale_h
-            : std::max((static_cast<double>(y) + 0.5) * scale_h - 0.5, 0.0);
-        const double floor_source = std::floor(source);
+        const float source = align_corners
+            ? static_cast<float>(y) * scale_h_f
+            : std::max((static_cast<float>(y) + 0.5f) * scale_h_f - 0.5f, 0.0f);
+        const float floor_source = std::floor(source);
         const int64_t top = std::clamp(static_cast<int64_t>(floor_source), int64_t{0}, height_in - 1);
         const int64_t bottom = std::min(top + 1, height_in - 1);
-        const float bottom_weight = static_cast<float>(source - floor_source);
+        const float bottom_weight = source - floor_source;
         plan.top_off[y] = top * input_row_bytes;
         plan.bottom_off[y] = bottom * input_row_bytes;
         plan.weight_top[y] = 1.0f - bottom_weight;
@@ -708,7 +711,8 @@ ResizePlan build_resize_plan(
 }
 
 std::shared_ptr<const ResizePlan> get_resize_plan(
-    const ResizeKey& key, int64_t height_in, int64_t width_in, double scale_h, double scale_w) {
+    const ResizeKey& key, int64_t height_in, int64_t width_in, double scale_h, double scale_w,
+    float scale_h_f, float scale_w_f) {
     constexpr size_t kLruSize = 8;
     static thread_local std::array<std::shared_ptr<const ResizePlan>, kLruSize> lru{};
     size_t hit = kLruSize;
@@ -718,7 +722,8 @@ std::shared_ptr<const ResizePlan> get_resize_plan(
     if (hit != 0) {
         std::shared_ptr<const ResizePlan> plan = hit < kLruSize
             ? lru[hit]
-            : std::make_shared<const ResizePlan>(build_resize_plan(key, height_in, width_in, scale_h, scale_w));
+            : std::make_shared<const ResizePlan>(build_resize_plan(
+                  key, height_in, width_in, scale_h, scale_w, scale_h_f, scale_w_f));
         for (size_t i = std::min(hit, kLruSize - 1); i > 0; --i) lru[i] = std::move(lru[i - 1]);
         lru[0] = std::move(plan);
     }
@@ -881,12 +886,17 @@ torch::Tensor avx512_bilinear_resize(
     }
     const double scale_h = avx512_resize::compute_scale(H_in, H_out, align_corners, scales_h);
     const double scale_w = avx512_resize::compute_scale(W_in, W_out, align_corners, scales_w);
+    // torch float-path scale (float division); the double values above are
+    // kept only for the plan-cache key.
+    const float scale_h_f = avx512_resize::torch_scale_f32(H_in, H_out, align_corners, scales_h);
+    const float scale_w_f = avx512_resize::torch_scale_f32(W_in, W_out, align_corners, scales_w);
     const ResizeKey key{
         C, H_in, W_in, H_out, W_out,
         std::bit_cast<uint64_t>(scale_h), std::bit_cast<uint64_t>(scale_w),
         static_cast<uint8_t>(is_channels_last), static_cast<uint8_t>(align_corners),
         static_cast<uint8_t>(rgb_path)};
-    const std::shared_ptr<const ResizePlan> plan = get_resize_plan(key, H_in, W_in, scale_h, scale_w);
+    const std::shared_ptr<const ResizePlan> plan =
+        get_resize_plan(key, H_in, W_in, scale_h, scale_w, scale_h_f, scale_w_f);
     bilinear_resize_kernel(*plan, input.data_ptr<uint8_t>(), output.data_ptr<uint8_t>(), N, is_channels_last);
     return output;
 }

@@ -92,6 +92,17 @@ class AVX512ResizeExtension:
         self._original_interpolate = None
         self._original_upsample_bilinear2d = None
         self._original_resize = None
+        # uint8 family auto-configuration: apply per-shape optimised u8 options
+        # (see avx512_auto_config.h) before dispatching. Disabled during sweep
+        # tuning, so explicit set_opt_flags/set_option calls are not overwritten.
+        self._u8_auto_config = True
+        self._u8_last_key = None
+        # f32 (float) family auto-configuration. For `bilinear` we pick the
+        # SPREAD/PACK64 flag and the NHWC rgb_path per shape; for `bicubic` the
+        # C++ side runs its own per-call auto-configure (master switch below).
+        self._f32_auto_config = True
+        self._f32_last_key = None
+        self._f32_last_rgb = 'cached'
 
     @property
     def is_available(self) -> bool:
@@ -326,11 +337,15 @@ class AVX512ResizeExtension:
                 "Cannot use AVX-512BW resize."
             )
 
+        if mode in ('bilinear_u8', 'bicubic_u8'):
+            self._maybe_auto_configure_u8(input, mode, size)
         if mode == 'bilinear_u8' and _C_bilinear_u8 is not None:
             return _C_bilinear_u8.resize(input, size, align_corners)
         elif mode == 'bicubic_u8' and _C_bicubic_u8 is not None:
             return _C_bicubic_u8.resize(input, size, align_corners)
         elif mode == 'bilinear' and _C_bilinear is not None:
+            if self._f32_auto_config:
+                rgb_path = self._auto_configure_bilinear_f32(input, size)
             return _C_bilinear.resize(input, size, align_corners, rgb_path=rgb_path)
         elif mode == 'bicubic' and _C_bicubic is not None:
             return _C_bicubic.resize(input, size, align_corners)
@@ -339,6 +354,206 @@ class AVX512ResizeExtension:
                 f"Mode '{mode}' is not supported or extension not available. "
                 "Supported modes: 'bilinear', 'bicubic', 'bilinear_u8', 'bicubic_u8'."
             )
+
+    # ------------------------------------------------------------------
+    # uint8 family: auto-configuration + option accessors
+    # ------------------------------------------------------------------
+    def _auto_configure_bilinear_u8(self, batch, h_in, w_in, h_out, w_out, cl):
+        if _C_bilinear_u8 is None:
+            return
+        out_bytes = h_out * w_out * 3              # dominant C=3 case
+        opt_flag = 3                               # V16 | H16 (bit-exact, fastest)
+        if batch > 1 or out_bytes >= 256 * 1024:
+            mpb = 0                               # parallelise whenever rows > 1
+        elif out_bytes >= 64 * 1024:
+            mpb = 16384                           # default threshold
+        else:
+            mpb = 65536                           # favour serial for small maps
+        _C_bilinear_u8.set_opt_flags(opt_flag)
+        _C_bilinear_u8.set_min_parallel_bytes(mpb)
+
+    def _auto_configure_bicubic_u8(self, batch, h_in, w_in, h_out, w_out, cl):
+        if _C_bicubic_u8 is None:
+            return
+        max_dim = max(h_in, w_in)
+        if max_dim < 512:
+            mwt = 32768                            # stay mostly serial
+        elif max_dim <= 1280:
+            mwt = 65536                            # moderate parallelism
+        else:
+            mwt = 0                                # use all threads
+        if batch > 1:
+            mwt = 0                                # batches always parallel
+        # two_phase: the runtime "auto" (~20% redo threshold) is sub-optimal.
+        # Empirically: strong downscale is fastest with the per-thread ring (0),
+        # upscale is fastest with the global two-phase (1).
+        hscale = h_out / max(1, h_in)
+        wscale = w_out / max(1, w_in)
+        if hscale < 0.6 or wscale < 0.6:
+            two_phase = 0
+        elif hscale > 1.4 or wscale > 1.4:
+            two_phase = 1
+        else:
+            two_phase = -1
+        opt = _C_bicubic_u8.set_option
+        opt('vbmi', -1)
+        opt('vnni', -1)
+        opt('window', -1)
+        opt('permute', -1)
+        opt('permute_split', -1)
+        opt('two_phase', two_phase)
+        opt('plan_cache', -1)
+        opt('min_work_per_thread', mwt)
+
+    def _maybe_auto_configure_u8(self, input, mode, size):
+        """Apply a per-shape u8 auto-config (only on shape change, so repeated
+        measured calls of the same shape incur no extra option-setting cost).
+        No-op when u8 auto-config is disabled (e.g. during option swee tuning).
+        """
+        if not self._u8_auto_config or mode not in ('bilinear_u8', 'bicubic_u8'):
+            return
+        n, c, h_in, w_in = input.size(0), input.size(1), input.size(2), input.size(3)
+        h_out, w_out = (size, size) if isinstance(size, int) else size
+        cl = input.is_contiguous(memory_format=torch.channels_last)
+        key = (mode, n, c, h_in, w_in, h_out, w_out, cl)
+        if key == self._u8_last_key:
+            return
+        self._u8_last_key = key
+        if mode == 'bilinear_u8':
+            self._auto_configure_bilinear_u8(n, h_in, w_in, h_out, w_out, cl)
+        else:
+            self._auto_configure_bicubic_u8(n, h_in, w_in, h_out, w_out, cl)
+
+    # Explicit u8 option setters (used by find_optimal / A-B sweeps, and by
+    # apps that want to override the auto-configured values).
+    def set_u8_bilinear_flags(self, flags: int) -> None:
+        if _C_bilinear_u8 is not None:
+            _C_bilinear_u8.set_opt_flags(flags)
+
+    def get_u8_bilinear_flags(self) -> int:
+        return _C_bilinear_u8.get_opt_flags() if _C_bilinear_u8 is not None else -1
+
+    def set_u8_bilinear_min_parallel_bytes(self, bytes: int) -> None:
+        if _C_bilinear_u8 is not None:
+            _C_bilinear_u8.set_min_parallel_bytes(bytes)
+
+    def set_u8_bicubic_option(self, name: str, value: int) -> bool:
+        if _C_bicubic_u8 is None:
+            return False
+        return bool(_C_bicubic_u8.set_option(name, value))
+
+    def reset_u8_bicubic_options(self) -> None:
+        """Restore bicubic_u8 options to their C++ defaults (needed before
+        single-option A-B sweeps, since g_opt is a persistent global)."""
+        opts = self._u8_bicubic_defaults()
+        for name, value in opts.items():
+            self.set_u8_bicubic_option(name, value)
+
+    @staticmethod
+    def _u8_bicubic_defaults() -> dict:
+        return {'vbmi': -1, 'vnni': -1, 'window': -1, 'permute': -1,
+                'permute_split': -1, 'two_phase': -1, 'plan_cache': -1,
+                'min_work_per_thread': 32768}
+
+    def describe_u8_bicubic(self, channels, channels_last, h_in, w_in,
+                            h_out, w_out) -> str:
+        if _C_bicubic_u8 is None:
+            return 'unavailable'
+        return _C_bicubic_u8.describe(channels, channels_last, h_in, w_in,
+                                      h_out, w_out, False)
+
+    def plan_info_u8(self, c, h_in, w_in, h_out, w_out, channels_last) -> dict:
+        if _C_bilinear_u8 is None:
+            return {}
+        return _C_bilinear_u8.plan_info(c, h_in, w_in, h_out, w_out,
+                                        channels_last, False)
+
+    # ------------------------------------------------------------------
+    # f32 family: option accessors (bilinear flags / bicubic options)
+    # ------------------------------------------------------------------
+    # f32 bicubic C++ defaults (g_opt state); -1 = auto/on-if-supported.
+    F32_BICUBIC_DEFAULTS = {'vbmi': -1, 'pack64': -1, 'pad_lines': -1,
+                            'plan_cache': -1, 'tile_pixels': 0,
+                            'min_work_per_thread': 32768}
+
+    def set_bilinear_opt_flags(self, flags: int) -> None:
+        """f32 bilinear flags: bit0 = SPREAD_VPERMB (C=3 path),
+        bit1 = VERTICAL_PACK64. Default 3 (both on)."""
+        if _C_bilinear is not None:
+            _C_bilinear.set_opt_flags(flags)
+
+    def get_bilinear_opt_flags(self) -> int:
+        return _C_bilinear.get_opt_flags() if _C_bilinear is not None else -1
+
+    def set_bicubic_option(self, name: str, value: int) -> bool:
+        """f32 bicubic option: vbmi | pack64 | pad_lines | plan_cache |
+        tile_pixels | min_work_per_thread | auto_config."""
+        if _C_bicubic is None:
+            return False
+        return bool(_C_bicubic.set_option(name, value))
+
+    def set_bicubic_auto_config(self, enabled: bool) -> None:
+        """Enable/disable f32 bicubic's per-call auto-configure (C++ side).
+        Disable before option sweeps so explicit settings are not
+        overwritten on the next resize call."""
+        if _C_bicubic is not None:
+            _C_bicubic.set_auto_config(bool(enabled))
+
+    def reset_bicubic_options(self) -> None:
+        """Restore f32 bicubic to the C++ default state (up-safe before
+        single-option A-B sweeps, since g_opt is a persistent global)."""
+        self.set_bicubic_auto_config(False)
+        for name, value in self.F32_BICUBIC_DEFAULTS.items():
+            self.set_bicubic_option(name, value)
+
+    # ------------------------------------------------------------------
+    # f32 (float) family: per-shape auto-configure for `bilinear`.
+    # ------------------------------------------------------------------
+    def set_f32_auto_config(self, enabled: bool) -> None:
+        """Enable/disable the per-shape auto-configure of f32 `bilinear`
+        (SPREAD/PACK64 flags + NHWC rgb_path).  Disable it while running an
+        option sweep so explicit set_bilinear_opt_flags / rgb_path values are
+        not overwritten.  `bicubic` runs its own C++ per-call auto-configure;
+        toggle that separately with set_bicubic_auto_config()."""
+        self._f32_auto_config = bool(enabled)
+        self._f32_last_key = None
+
+    def get_f32_auto_config(self) -> bool:
+        return self._f32_auto_config
+
+    def _auto_configure_bilinear_f32(self, input, size) -> str:
+        """Pick the SPREAD/PACK64 flag (stored globally) and the NHWC rgb path
+        for the current shape; re-do the work only when the shape changes and
+        return the rgb path that should be used.
+
+        Rule source: results/optimal_config/OPTIMAL_CONFIG_ANALYSIS.md.
+        Multi-threaded or small/medium images are fastest with the PACK64-only
+        flag (2); the 1080p/1T case keeps the default (3); NHWC uses the
+        cached_nosplit pass (equal at T=1, -17...-70% at T>1)."""
+        n, c = input.size(0), input.size(1)
+        h_in, w_in = input.size(2), input.size(3)
+        h_out, w_out = (size, size) if isinstance(size, int) else size
+        cl = input.is_contiguous(memory_format=torch.channels_last)
+        key = (n, c, h_in, w_in, h_out, w_out, cl)
+        if key == self._f32_last_key:
+            return self._f32_last_rgb
+        self._f32_last_key = key
+        max_dim = max(h_in, w_in)
+        threads = torch.get_num_threads() if hasattr(torch, 'get_num_threads') else 1
+        if threads > 1 or max_dim < 1280:
+            flag = 2                                  # VERTICAL_PACK64 only
+        else:
+            flag = 3                                  # default (both bits)
+        if _C_bilinear is not None:
+            _C_bilinear.set_opt_flags(flag)
+        self._f32_last_rgb = 'cached_nosplit' if cl else 'cached'
+        return self._f32_last_rgb
+
+    def set_u8_auto_config(self, enabled: bool) -> None:
+        """Enable/disable automatic u8 option configuration.
+        Disable before running option sweeps so explicit settings are kept."""
+        self._u8_auto_config = bool(enabled)
+        self._u8_last_key = None
 
     def get_version(self) -> str:
         """Get the extension version."""
@@ -507,3 +722,101 @@ def print_auto_config_info() -> None:
     if info['bicubic']:
         print(f"Bicubic: Auto-configured based on input dimensions")
     print("=" * 40)
+
+
+# ======================================================================
+# uint8 family public API (bilinear_u8 / bicubic_u8 option controls)
+# ======================================================================
+def set_u8_auto_config(enabled: bool = True) -> None:
+    """Enable/disable a per-shape auto-configuration of the u8 option sets.
+
+    When enabled (default), the extension applies the optimised u8 optimisation
+    flags for a given shape before dispatching resize. Disable this while running
+    option sweeps (e.g. find_optimal_config.py) so explicit set_opt_flags / 
+    set_option calls are not overwritten by the auto-config.
+    """
+    _extension.set_u8_auto_config(enabled)
+
+
+def set_u8_bilinear_flags(flags: int) -> None:
+    """Set the bilinear_u8 optimization flag bitmask: bit0 = 16-bit vertical, 
+    bit1 = 16-bit horizontal (default 3). All values produce identical output."""
+    _extension.set_u8_bilinear_flags(flags)
+
+
+def get_u8_bilinear_flags() -> int:
+    """Get the current bilinear_u8 optimization flag bitmask."""
+    return _extension.get_u8_bilinear_flags()
+
+
+def set_u8_bilinear_min_parallel_bytes(bytes: int) -> None:
+    """Set the minimum output bytes before bilinear_u8 uses OpenMP (default 16384)."""
+    _extension.set_u8_bilinear_min_parallel_bytes(bytes)
+
+
+def set_u8_bicubic_option(name: str, value: int) -> bool:
+    """Set one bicubic_u8 named option: vbmi | vnni | window | permute |
+    permute_split | two_phase | plan_cache | min_work_per_thread."""
+    return _extension.set_u8_bicubic_option(name, value)
+
+
+def reset_u8_bicubic_options() -> None:
+    """Restore bicubic_u8 options to their defaults (needed before single-option sweeps)."""
+    _extension.reset_u8_bicubic_options()
+
+
+def describe_u8_bicubic(channels: int, channels_last: bool, h_in: int, w_in: int,
+                        h_out: int, w_out: int) -> str:
+    """Report which bicubic_u8 code path a geometry would use (for logs/tests)."""
+    return _extension.describe_u8_bicubic(channels, channels_last, h_in, w_in,
+                                          h_out, w_out)
+
+
+def plan_info_u8(c: int, h_in: int, w_in: int, h_out: int, w_out: int,
+                 channels_last: bool) -> dict:
+    """bilinear_u8 plan diagnostics: weight precisions and per-block 16-bit modes."""
+    return _extension.plan_info_u8(c, h_in, w_in, h_out, w_out, channels_last)
+
+
+# ---------------------------------------------------------------------------
+# f32 family: module-level helpers (mirror the class methods above)
+# ---------------------------------------------------------------------------
+def set_bilinear_opt_flags(flags: int) -> None:
+    """f32 bilinear flags: bit0 = SPREAD_VPERMB (C=3 path), bit1 =
+    VERTICAL_PACK64. Default 3 (both on)."""
+    _extension.set_bilinear_opt_flags(flags)
+
+
+def get_bilinear_opt_flags() -> int:
+    """Get the current f32 bilinear optimization flags."""
+    return _extension.get_bilinear_opt_flags()
+
+
+def set_f32_auto_config(enabled: bool = True) -> None:
+    """Enable/disable the per-shape auto-configure of f32 `bilinear` (the
+    SPREAD/PACK64 flag + NHWC rgb_path selection).  Disable it while running an
+    option sweep so explicit set_bilinear_opt_flags / rgb_path values are not
+    overwritten.  `bicubic` C++ per-call auto-configure is separate; toggle it
+    with set_bicubic_auto_config()."""
+    _extension.set_f32_auto_config(enabled)
+
+
+def get_f32_auto_config() -> bool:
+    """Whether the f32 `bilinear` per-shape auto-configure is enabled."""
+    return _extension.get_f32_auto_config()
+
+
+def set_bicubic_option(name: str, value: int) -> bool:
+    """f32 bicubic option: vbmi | pack64 | pad_lines | plan_cache |
+    tile_pixels | min_work_per_thread | auto_config."""
+    return _extension.set_bicubic_option(name, value)
+
+
+def set_bicubic_auto_config(enabled: bool = True) -> None:
+    """Enable/disable f32 bicubic's per-call auto-configure (C++ side)."""
+    _extension.set_bicubic_auto_config(enabled)
+
+
+def reset_bicubic_options() -> None:
+    """Restore f32 bicubic options to the C++ default state."""
+    _extension.reset_bicubic_options()

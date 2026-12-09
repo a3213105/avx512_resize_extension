@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -64,15 +65,27 @@ struct Options {
 };
 static Options g_opt;
 
-// PyTorch's cubic interpolation uses a = -0.75.
-static inline float cubic_kernel_float(float x) {
-    float abs_x = std::abs(x);
-    if (abs_x <= 1.0f) {
-        return ((1.25f * abs_x - 2.25f) * abs_x) * abs_x + 1.0f;
-    } else if (abs_x < 2.0f) {
-        return ((-0.75f * abs_x + 3.75f) * abs_x - 6.0f) * abs_x + 3.0f;
-    }
-    return 0.0f;
+// Master switch for the per-call auto-configure (production default: on).
+// The tuning harness turns it off and pins explicit option values instead.
+static std::atomic<bool> g_auto_config_enabled{true};
+void set_auto_config_enabled(bool enabled) {
+    g_auto_config_enabled.store(enabled, std::memory_order_relaxed);
+}
+bool is_auto_config_enabled() {
+    return g_auto_config_enabled.load(std::memory_order_relaxed);
+}
+
+// PyTorch-exact cubic coefficients (UpSample.h, scalar_t=float):
+// evaluated unconditionally with the torch sign pattern (cc2 at (t+1) /
+// (x2+1), cc1 at t / x2=1-t), so results match torch bit-for-bit. Evaluating
+// the piecewise kernel with negated distances is NOT bit-identical.
+static inline float cubic_convolution1(float x) {
+    const float A = -0.75f;
+    return ((A + 2.0f) * x - (A + 3.0f)) * x * x + 1.0f;
+}
+static inline float cubic_convolution2(float x) {
+    const float A = -0.75f;
+    return ((A * x - 5.0f * A) * x + 8.0f * A) * x - 4.0f * A;
 }
 
 // Same as v0.2.0: clamped source coordinates and cubic weights for one axis.
@@ -92,9 +105,13 @@ static void precompute_weights(
         }
         int64_t in_idx = std::min(static_cast<int64_t>(std::floor(in_pos)), in_size - 1);
         float frac = std::clamp(in_pos - static_cast<float>(in_idx), 0.0f, 1.0f);
-        for (int j = 0; j < 4; ++j) {
-            weights[i][j] = cubic_kernel_float(frac - static_cast<float>(j - 1));
-        }
+        // Torch get_cubic_upsample_coefficients: x2 = 1 - t, and cc2 inputs are
+        // (t + 1) and (x2 + 1) — evaluated in this exact float order.
+        const float x2 = 1.0f - frac;
+        weights[i][0] = cubic_convolution2(frac + 1.0f);
+        weights[i][1] = cubic_convolution1(frac);
+        weights[i][2] = cubic_convolution1(x2);
+        weights[i][3] = cubic_convolution2(x2 + 1.0f);
         for (int j = 0; j < 4; ++j) {
             coords[i][j] = std::clamp(in_idx + j - 1, static_cast<int64_t>(0), in_size - 1);
         }
@@ -175,10 +192,14 @@ static std::shared_ptr<const Plan> build_plan(
     }
     p.px_block = 16;
 
-    const float scale_h = static_cast<float>(
-        avx512_resize::compute_scale(height_in, height_out, align_corners));
-    const float scale_w = static_cast<float>(
-        avx512_resize::compute_scale(width_in, width_out, align_corners));
+    // torch float path: float division (area_pixel_compute_scale<float>).
+    // NOTE: experiments show the remaining rare ±1 rounding ties (frac within
+    // ~2 ULP of .5, ~4-18 px per multi-MP image) come from compiler-level FMA
+    // contraction inside torch's scalar loops, not from these formulas.
+    const float scale_h = avx512_resize::torch_scale_f32(
+        height_in, height_out, align_corners);
+    const float scale_w = avx512_resize::torch_scale_f32(
+        width_in, width_out, align_corners);
     std::vector<std::array<float, 4>> x_weights;
     std::vector<std::array<int64_t, 4>> x_coords;
     precompute_weights(scale_h, height_out, height_in, p.y_weights, p.y_coords, align_corners);
@@ -577,6 +598,9 @@ bool set_option(const std::string& name, int value) {
     else if (name == "plan_cache") g_opt.plan_cache = value;
     else if (name == "tile_pixels") g_opt.tile_pixels = value;
     else if (name == "min_work_per_thread") g_opt.min_work_per_thread = value;
+    else if (name == "auto_config") {
+        g_auto_config_enabled.store(value != 0, std::memory_order_relaxed);
+    }
     else return false;
     return true;
 }
@@ -586,7 +610,25 @@ bool set_option(const std::string& name, int value) {
 #ifndef AVX512_BICUBIC_NO_TORCH
 namespace {
 
-// Auto-configure bicubic optimization based on input dimensions
+// Number of OpenMP worker threads in the current process. The pool is fixed at
+// process start (OMP_NUM_THREADS), so this is stable for the life of the
+// process and can drive per-shape option selection without a lock.
+static int runtime_thread_count() {
+#ifdef _OPENMP
+    int t = omp_get_max_threads();
+    if (t > 0) return t;
+#endif
+    return 1;
+}
+
+// Auto-configure bicubic optimization per call.
+//
+// The rule table below is derived from the per-case single-knob sweep in
+// scripts/find_optimal_config.py (results/optimal_config/optimal_all.csv).
+// With the master switch off (tuning) g_opt is left to explicit set_option
+// values; with it on (production) this picks the empirically-greedy knob set
+// for the current (size, scale, layout, batch, threads) shape. `-1` = leave the
+// knob to the kernel's own auto decision.
 static void auto_configure_bicubic_optimization(
     int64_t batch_size,
     int64_t h_in,
@@ -595,16 +637,24 @@ static void auto_configure_bicubic_optimization(
     int64_t w_out,
     bool is_channels_last) {
 
-    // Determine image size category
-    int64_t max_dim = std::max(h_in, w_in);
-    bool is_small = max_dim < 512;
-    bool is_medium = max_dim >= 512 && max_dim <= 1280;
-    bool is_large = max_dim > 1280;
-    bool is_batch = batch_size > 1;
+    const int64_t max_dim = std::max(h_in, w_in);
+    const double scale_h = static_cast<double>(h_out) / static_cast<double>(h_in);
+    const double scale_w = static_cast<double>(w_out) / static_cast<double>(w_in);
+    const double scale = std::min(scale_h, scale_w);   // worst-axis contraction
+    const bool downscale = scale < 0.75;
+    const bool is_small = max_dim < 512;
+    const bool is_medium = max_dim >= 512 && max_dim <= 1280;
+    const bool is_batch = batch_size > 1;
+    const bool mt = runtime_thread_count() > 1;
 
-    // Auto-configure options based on image size and layout
+    // min_work_per_thread: 0 = split as fine as possible (best once the pool
+    // is actually parallel); otherwise keep work chunks large to stay mostly
+    // serial on a single worker.
+    int mwt = mt ? 0 : 32768;
+
     if (is_batch) {
-        // Batch processing (N > 1)
+        // Batch (N > 1): always parallelise; vbmi+pack64 win at 8T on both
+        // the upscale and downscale batch cases.
         bicubic::g_opt.vbmi = 1;
         bicubic::g_opt.pack64 = 1;
         bicubic::g_opt.pad_lines = 0;
@@ -612,39 +662,39 @@ static void auto_configure_bicubic_optimization(
         bicubic::g_opt.tile_pixels = 128;
         bicubic::g_opt.min_work_per_thread = 0;
     } else if (is_small) {
-        // Small images (256x256 -> 512x512)
+        // Small: cheap plan_cache reuse helps; vbmi=1 for the up/1:1 cases.
         bicubic::g_opt.vbmi = 1;
         bicubic::g_opt.pack64 = -1;
         bicubic::g_opt.pad_lines = 0;
-        bicubic::g_opt.plan_cache = -1;
+        bicubic::g_opt.plan_cache = 1;
         bicubic::g_opt.tile_pixels = 0;
-        bicubic::g_opt.min_work_per_thread = 32768;
+        bicubic::g_opt.min_work_per_thread = mwt;
     } else if (is_medium) {
-        if (is_channels_last) {
-            // Medium images NHWC (720p -> 1080p)
+        // Medium: vbmi=1 on the 1:1/upscale family; plan_cache + pad_lines=1
+        // and full parallelism on the downscale family.
+        bicubic::g_opt.vbmi = 1;
+        bicubic::g_opt.pack64 = -1;
+        bicubic::g_opt.pad_lines = is_channels_last ? -1 : (downscale ? 1 : 0);
+        bicubic::g_opt.plan_cache = (downscale && mt) ? 1 : -1;
+        bicubic::g_opt.tile_pixels = !downscale && (is_channels_last || mt) ? 128 : 0;
+        bicubic::g_opt.min_work_per_thread = mwt;
+    } else {
+        // Large: heavy downscale (video/photo) is dominated by plan_cache;
+        // upscale/1:1 by vbmi + pack64 (+ tile=128 once the pool is wide).
+        if (downscale) {
+            bicubic::g_opt.vbmi = 1;
+            bicubic::g_opt.pack64 = -1;
+            bicubic::g_opt.pad_lines = -1;
+            bicubic::g_opt.plan_cache = 1;
+            bicubic::g_opt.tile_pixels = 0;
+        } else {
             bicubic::g_opt.vbmi = 1;
             bicubic::g_opt.pack64 = 1;
             bicubic::g_opt.pad_lines = -1;
             bicubic::g_opt.plan_cache = -1;
-            bicubic::g_opt.tile_pixels = 64;
-            bicubic::g_opt.min_work_per_thread = 65536;
-        } else {
-            // Medium images NCHW (720p -> 1080p)
-            bicubic::g_opt.vbmi = 0;
-            bicubic::g_opt.pack64 = 0;
-            bicubic::g_opt.pad_lines = 1;
-            bicubic::g_opt.plan_cache = -1;
-            bicubic::g_opt.tile_pixels = 128;
-            bicubic::g_opt.min_work_per_thread = 65536;
+            bicubic::g_opt.tile_pixels = mt ? 128 : 0;
         }
-    } else if (is_large) {
-        // Large images NCHW (1080p -> 4K)
-        bicubic::g_opt.vbmi = 1;
-        bicubic::g_opt.pack64 = -1;
-        bicubic::g_opt.pad_lines = -1;
-        bicubic::g_opt.plan_cache = 1;
-        bicubic::g_opt.tile_pixels = 0;
-        bicubic::g_opt.min_work_per_thread = 65536;
+        bicubic::g_opt.min_work_per_thread = mwt;
     }
 }
 
@@ -683,8 +733,10 @@ torch::Tensor avx512_bicubic_resize(
     TORCH_CHECK(is_channels_last || input.is_contiguous(),
                 "Input must be contiguous NCHW or channels-last");
 
-    // Auto-configure optimization based on input dimensions
-    auto_configure_bicubic_optimization(N, H_in, W_in, H_out, W_out, is_channels_last);
+    // Auto-configure optimization based on input dimensions (skipped when the
+    // harness pins explicit option values via set_option / set_auto_config).
+    if (bicubic::is_auto_config_enabled())
+        auto_configure_bicubic_optimization(N, H_in, W_in, H_out, W_out, is_channels_last);
 
     torch::Tensor output = is_channels_last
         ? torch::empty({N, C, H_out, W_out}, input.options(), torch::MemoryFormat::ChannelsLast)
@@ -703,10 +755,10 @@ torch::Tensor avx512_bicubic_resize_py(
 
 bool check_avx512bw() { return avx512_resize::has_avx512bw(); }
 
-std::string get_version() { return "0.3.0"; }
+std::string get_version() { return "0.3.1"; }
 
 std::string get_build_info() {
-    std::string info = "PyTorch Resize AVX-512 Extension (Bicubic) v0.3.0\n";
+    std::string info = "PyTorch Resize AVX-512 Extension (Bicubic) v0.3.1\n";
     info += "AVX-512BW kernels: target-attributed and runtime-dispatched\n";
     info += std::string("AVX512-VBMI paths: ") + (avx512_resize::has_avx512vbmi() ? "available" : "not available") + "\n";
 #if defined(__GNUC__)
@@ -725,8 +777,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "AVX-512BW optimized bicubic resize for uint8 tensors",
           py::arg("input"), py::arg("output_size"), py::arg("align_corners"));
     m.def("set_option", &bicubic::set_option,
-          "Ablation: vbmi | pack64 | pad_lines | plan_cache | tile_pixels | min_work_per_thread",
+          "Ablation: vbmi | pack64 | pad_lines | plan_cache | tile_pixels | min_work_per_thread | auto_config",
           py::arg("name"), py::arg("value"));
+    m.def("set_auto_config", &bicubic::set_auto_config_enabled,
+          "Enable/disable the per-call auto-configure (sweeps disable it)",
+          py::arg("enabled"));
     m.def("check_avx512bw", &check_avx512bw, "Check if AVX512BW is available");
     m.def("get_version", &get_version, "Get version information");
     m.def("get_build_info", &get_build_info, "Get build information");

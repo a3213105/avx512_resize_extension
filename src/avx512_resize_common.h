@@ -45,6 +45,13 @@ inline bool detect_avx512vbmi() {
     return (ecx & (1u << 1)) != 0;  // AVX512_VBMI
 }
 
+inline bool detect_avx512vnni() {
+    if (!detect_avx512bw()) return false;
+    unsigned int eax, ebx, ecx, edx;
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    return (ebx & (1u << 4)) != 0;  // AVX512_VNNI
+}
+
 }  // namespace detail
 
 inline bool has_avx512bw() {
@@ -55,6 +62,29 @@ inline bool has_avx512bw() {
 inline bool has_avx512vbmi() {
     static const bool value = detail::detect_avx512vbmi();
     return value;
+}
+
+inline bool has_avx512vnni() {
+    static const bool value = detail::detect_avx512vnni();
+    return value;
+}
+
+// Bit-exactness helper: replicate torch's area_pixel_compute_scale<float>
+// semantics — all arithmetic in float (float division of the sizes), with the
+// explicit-scale case computed as in torch (double 1/scale then cast).
+inline float torch_scale_f32(
+    int64_t input_size, int64_t output_size, bool align_corners,
+    std::optional<double> scale_factor = std::nullopt) {
+    if (align_corners) {
+        return output_size > 1
+            ? static_cast<float>(input_size - 1) /
+                  static_cast<float>(output_size - 1)
+            : 0.0f;
+    }
+    if (scale_factor.has_value() && *scale_factor > 0.0) {
+        return static_cast<float>(1.0 / *scale_factor);
+    }
+    return static_cast<float>(input_size) / static_cast<float>(output_size);
 }
 
 inline double compute_scale(

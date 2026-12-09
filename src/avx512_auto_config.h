@@ -203,4 +203,145 @@ inline const char* get_rgb_path_string(RgbPathOption path) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// uint8 (torch-exact) family auto-configuration
+// ---------------------------------------------------------------------------
+// The u8 kernels use a different option surface from the fp32 family above.
+//
+//   bilinear_u8 (_C_bilinear_u8):
+//       set_opt_flags(flags): bit0 = 16-bit vertical kernel, bit1 = 16-bit
+//                             horizontal kernel. Both are bit-exact; the flags
+//                             are pure perf switches. Default 3 (both on).
+//       set_min_parallel_bytes(n): minimum output bytes before OpenMP is used.
+//       plan_info(...): diagnostics (16-bit eligibility, per-block modes).
+//
+//   bicubic_u8 (_C_bicubic_u8):
+//       set_option(name, value) for each of the 8 named options below.
+
+// bilinear_u8 optimization flags (mirror OptFlags in avx512_bilinear_u8.cpp)
+enum class BilinearU8OptFlag {
+    NONE = 0,   // 32-bit (vpmaddwd) fallback kernels for both axes
+    V16  = 1,   // bit0 = 16-bit vertical kernel
+    H16  = 2,   // bit1 = 16-bit horizontal kernel
+    ALL  = 3,   // both 16-bit kernels (default: bit-exact and fastest)
+};
+
+// bilinear_u8 options
+struct BilinearU8Options {
+    int opt_flag = 3;                    // BilinearU8OptFlag::ALL
+    int min_parallel_bytes = 16384;      // output bytes before OpenMP kicks in
+};
+
+// bicubic_u8 options (mirror Options in avx512_bicubic_u8.cpp).
+// Convention: -1 = auto/on-if-supported, 0 = off, else absolute value.
+struct BicubicU8Options {
+    int vbmi = -1;                     // vpermb / vpermt2b paths (needs CPU VBMI)
+    int vnni = -1;                     // vpdpwssd (needs CPU VNNI)
+    int window = -1;                   // NHWC C>=2: 16-byte window loads
+    int permute = -1;                  // 1 byte/elem rows: vpermt2b instead of gather
+    int permute_split = -1;            // allow 8+8 split permute for strong downscale
+    int two_phase = -1;                // -1 auto / 0 never / 1 always (multi-thread)
+    int plan_cache = -1;               // reuse tables across calls
+    int min_work_per_thread = 32768;   // output bytes per thread; 0 = all threads
+};
+
+// Auto-configuration result for the uint8 family.
+struct U8AutoConfig {
+    BilinearU8Options bilinear = BilinearU8Options{};
+    BicubicU8Options bicubic = BicubicU8Options{};
+    bool is_batch = false;
+    ImageSizeCategory size_category = ImageSizeCategory::MEDIUM;
+};
+
+// Auto-configure the uint8 bilinear kernel.
+// The 16-bit kernels are bit-exact and fastest, so opt_flag defaults to ALL.
+// min_parallel_bytes (the OpenMP threshold) is the only geometry-coupled knob:
+// small outputs stay serial (avoid fork/join overhead), large ones parallelise.
+inline U8AutoConfig auto_configure_bilinear_u8(
+    int64_t batch_size,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t h_out,
+    int64_t w_out,
+    bool is_channels_last) {
+
+    U8AutoConfig config;
+    config.is_batch = is_batch_processing(batch_size);
+    config.size_category = get_image_size_category(h_in, w_in);
+    const int64_t out_bytes = static_cast<int64_t>(h_out) * w_out * 3;  // C=3 case
+
+    config.bilinear.opt_flag = static_cast<int>(BilinearU8OptFlag::ALL);
+    if (config.is_batch || out_bytes >= (256 * 1024)) {
+        config.bilinear.min_parallel_bytes = 0;       // parallelise whenever rows > 1
+    } else if (out_bytes >= (64 * 1024)) {
+        config.bilinear.min_parallel_bytes = 16384;   // default threshold
+    } else {
+        config.bilinear.min_parallel_bytes = 65536;   // favour serial for small maps
+    }
+    return config;
+}
+
+// Auto-configure the uint8 bicubic kernel.
+// ISA / access paths stay "auto" (-1) so the CPUID-based gating picks the
+// fastest available variant (vbmi on, vnni off where unsupported, window loads
+// for NHWC, permute / 8+8 split for downscale, two_phase when it pays).
+// min_work_per_thread is the primary geometry-coupled (threading) knob.
+inline U8AutoConfig auto_configure_bicubic_u8(
+    int64_t batch_size,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t h_out,
+    int64_t w_out,
+    bool is_channels_last) {
+
+    U8AutoConfig config;
+    config.is_batch = is_batch_processing(batch_size);
+    config.size_category = get_image_size_category(h_in, w_in);
+
+    config.bicubic.vbmi = -1;
+    config.bicubic.vnni = -1;
+    config.bicubic.window = -1;
+    config.bicubic.permute = -1;
+    config.bicubic.permute_split = -1;
+    config.bicubic.plan_cache = -1;
+
+    // two_phase: the runtime "auto" threshold (~20% ring redo) is sub-optimal.
+    // Empirically (find_optimal script): strong downscale is fastest with the
+    // per-thread ring (0); upscale is fastest with the global two-phase (1).
+    const double hscale = get_scale_factor(h_out, h_in);
+    const double wscale = get_scale_factor(w_out, w_in);
+    if (hscale < 0.6 || wscale < 0.6) {
+        config.bicubic.two_phase = 0;   // strong downscale: ring reuses source rows
+    } else if (hscale > 1.4 || wscale > 1.4) {
+        config.bicubic.two_phase = 1;   // upscale: global two-phase wins
+    } else {
+        config.bicubic.two_phase = -1;  // near 1:1: let the runtime decide
+    }
+
+    switch (config.size_category) {
+        case ImageSizeCategory::SMALL:
+            config.bicubic.min_work_per_thread = 32768;  // stay mostly serial
+            break;
+        case ImageSizeCategory::MEDIUM:
+            config.bicubic.min_work_per_thread = 65536;  // moderate parallelism
+            break;
+        case ImageSizeCategory::LARGE:
+            config.bicubic.min_work_per_thread = 0;      // use all threads
+            break;
+    }
+    if (config.is_batch) {
+        config.bicubic.min_work_per_thread = 0;          // batches always parallel
+    }
+    return config;
+}
+
+// Whether a geometry is a "strong downscale" (drives the 8+8 split / two_phase
+// decisions inside the bicubic_u8 kernel).
+inline bool is_strong_downscale(int64_t h_in, int64_t w_in,
+                                int64_t h_out, int64_t w_out) {
+    const double hscale = get_scale_factor(h_out, h_in);
+    const double wscale = get_scale_factor(w_out, w_in);
+    return hscale < 0.6 || wscale < 0.6;
+}
+
 }  // namespace avx512_resize
