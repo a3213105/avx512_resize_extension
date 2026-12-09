@@ -83,7 +83,7 @@ OMP_NUM_THREADS=4 python scripts/check_accuracy.py --shape 2,3,128,128 --out 256
 运行 benchmark：
 
 ```bash
-OMP_NUM_THREADS=4 python tests/bench_latency.py --case 2,3,128,128,256,256 --iters 100
+OMP_NUM_THREADS=4 python scripts/bench_latency.py --case 2,3,128,128,256,256 --iters 100
 ```
 
 实现和验证细节见 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) 与 [VERIFICATION_GUIDE.md](VERIFICATION_GUIDE.md)。

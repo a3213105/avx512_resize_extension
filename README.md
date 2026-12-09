@@ -6,11 +6,12 @@ The distribution name is `pytorch-resize-avx512-extension`. The Python import re
 
 ## Supported Inputs
 
-- 4D CPU `uint8` tensors in contiguous NCHW or channels-last format
-- 1-4 channels for the fixed-point paths, in either layout
+- 4D CPU tensors in contiguous NCHW or channels-last format, dtype `uint8` (fixed-point kernels) or `float32` (float kernels)
+- 1-4 channels in either layout
 - Positive input and output spatial dimensions
-- Automatic interception supports explicit output sizes without antialiasing
-- The fixed-point bilinear path requires AVX-512VBMI; bicubic requires AVX-512BW
+- Automatic interception supports explicit output sizes without antialiasing (`scale_factor` and antialias calls stay on PyTorch)
+- Fixed-point bilinear requires AVX-512VBMI; all other kernels require AVX-512BW
+- `bilinear_f32` resizes both spatial axes; one unchanged axis falls back to PyTorch. `bicubic_f32` may resize a single axis
 
 ## Install and Build
 
@@ -29,18 +30,29 @@ Install the PyTorch build you intend to use before this step. AVX-512 compiler o
 ```python
 import avx512_resize_extension as resize_ext
 
-# Direct call
-result_u8 = resize_ext.resize(input_tensor, size=(512, 512), mode="bilinear_u8")
+# Direct calls
+x_u8 = torch.randint(0, 256, (1, 3, 256, 256), dtype=torch.uint8)
+result_u8 = resize_ext.resize(x_u8, size=(512, 512), mode="bilinear_u8")   # bit-exact
+
+x_f32 = x_u8.float()
+result_f32 = resize_ext.resize(x_f32, size=(512, 512), mode="bicubic_f32") # ~ULP
 
 # Or optionally intercept torch.nn.functional.interpolate
 resize_ext.enable()
-result = torch.nn.functional.interpolate(
-    input_tensor, size=(512, 512), mode="bicubic", align_corners=False
-)
+result_u8 = torch.nn.functional.interpolate(
+    x_u8, size=(512, 512), mode="bicubic", align_corners=False
+)   # routed to the u8 kernels by default
+
+resize_ext.set_f32_interception(True)   # opt-in for float32 (off by default)
+result_f32 = torch.nn.functional.interpolate(
+    x_f32, size=(512, 512), mode="bicubic", align_corners=False
+)   # routed to the f32 kernels
 resize_ext.disable()
 ```
 
-The direct API supports `mode="bilinear_u8"` and `mode="bicubic_u8"` for the fixed-point kernels (uint8 input/output, bit-exact to PyTorch's native uint8 path). Automatic interception uses the same kernels for eligible uint8 calls, and falls back to PyTorch for unsupported inputs, missing CPU features, `scale_factor`, or antialiasing.
+The direct API supports four modes: `mode="bilinear_u8"` / `mode="bicubic_u8"` (uint8 input/output, bit-exact to PyTorch's native uint8 path) and `mode="bilinear_f32"` / `mode="bicubic_f32"` (float32 input/output, within tolerance of the float path). Automatic interception uses the fixed-point kernels for eligible uint8 calls by default, and the float kernels for float32 calls only after `set_f32_interception(True)`. Unsupported inputs, missing CPU features, `scale_factor`, or antialiasing fall back to PyTorch.
+
+Float32 option helpers: `set_bilinear_f32_opt_flags(flags)` (V16|H16 bit mask), `set_bicubic_f32_option(name, value)` for `vbmi` / `pack64` / `pad_lines` / `plan_cache` / `tile_pixels` / `min_work_per_thread`, `set_bicubic_f32_auto_config(enabled)`, and `resize(..., mode="bilinear_f32", rgb_path="cached"|"cached_nosplit"|"legacy")`.
 
 ## Correctness
 
@@ -87,7 +99,7 @@ These are short single-host measurements; gains vary with scale and block mix. O
 Run the benchmark with:
 
 ```bash
-OMP_NUM_THREADS=4 python tests/bench_latency.py --case 2,3,128,128,256,256 --iters 100
+OMP_NUM_THREADS=4 python scripts/bench_latency.py --case 2,3,128,128,256,256 --iters 100
 ```
 
 ## Optimization Configuration Search
@@ -201,7 +213,7 @@ The search tests multiple tensor shapes and layouts with 1C, 4C, and 8C thread c
 - 2160×3840 → 224×224
 - 2160×3840 → 640×640
 
-Results are saved to `results/optimal_config/` with:
+Results are saved to `results/optimal_config_<timestamp>/` with:
 - CSV file with detailed measurements including thread count
 - Summary file with optimal configurations per test case and thread count
 

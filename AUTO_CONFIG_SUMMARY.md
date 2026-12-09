@@ -12,8 +12,8 @@
 - [src/avx512_auto_config.h](src/avx512_auto_config.h) - 自动配置头文件，定义配置规则和函数
 
 **修改文件：**
-- [src/avx512_bilinear.cpp](src/avx512_bilinear.cpp) - 添加 bilinear 自动配置函数
-- [src/avx512_bicubic.cpp](src/avx512_bicubic.cpp) - 添加 bicubic 自动配置函数
+- [src/avx512_bilinear_u8.cpp](src/avx512_bilinear_u8.cpp) - 添加 bilinear 自动配置函数
+- [src/avx512_bicubic_u8.cpp](src/avx512_bicubic_u8.cpp) - 添加 bicubic 自动配置函数
 - [avx512_resize_extension/__init__.py](avx512_resize_extension/__init__.py) - 添加 Python API
 
 ### 2. Bilinear 自动配置规则
@@ -79,7 +79,7 @@ min_work_per_thread = 0
 ## 测试结果
 
 ### 测试脚本
-- [tests/test_auto_config.py](tests/test_auto_config.py) - 自动配置测试脚本
+- 自动配置行为由安装验证与准确性脚本覆盖：`./scripts/run_verification.sh`
 - [demo_auto_config.py](demo_auto_config.py) - 自动配置演示脚本
 
 ### 测试结果
@@ -143,11 +143,11 @@ avx.print_auto_config_info()
 import avx512_resize_extension as avx
 
 # 手动设置 bilinear opt_flags
-avx._C_bilinear.set_opt_flags(2)  # VERTICAL_PACK64
+avx.set_u8_bilinear_flags(2)  # VERTICAL_PACK64
 
 # 手动设置 bicubic 选项
-avx._C_bicubic.set_option('vbmi', 1)
-avx._C_bicubic.set_option('pack64', 1)
+avx.set_u8_bicubic_option('vbmi', 1)
+avx.set_u8_bicubic_option('pack64', 1)
 ```
 
 ## 性能影响
@@ -170,7 +170,7 @@ avx._C_bicubic.set_option('pack64', 1)
 ## 文档
 
 - [AUTO_CONFIG_GUIDE.md](AUTO_CONFIG_GUIDE.md) - 详细的自动配置指南
-- [results/optimal_config/OPTIMAL_CONFIG_GUIDE.md](results/optimal_config/OPTIMAL_CONFIG_GUIDE.md) - 最优配置指南
+- [tools/find_optimal_config.sh](tools/find_optimal_config.sh) - 最优配置搜索
 
 ## 关键特性
 
@@ -184,7 +184,7 @@ avx._C_bicubic.set_option('pack64', 1)
 
 ### Bilinear 自动配置
 
-位置：[src/avx512_bilinear.cpp](src/avx512_bilinear.cpp#L730-L760)
+位置：[src/avx512_bilinear_u8.cpp](src/avx512_bilinear_u8.cpp)（`auto_configure_bilinear_optimization`）
 
 `auto_configure_bilinear_optimization()` 函数：
 1. 确定图像尺寸类别
@@ -194,7 +194,7 @@ avx._C_bicubic.set_option('pack64', 1)
 
 ### Bicubic 自动配置
 
-位置：[src/avx512_bicubic.cpp](src/avx512_bicubic.cpp#L580-L640)
+位置：[src/avx512_bicubic_u8.cpp](src/avx512_bicubic_u8.cpp)（`auto_configure_bicubic_optimization`）
 
 `auto_configure_bicubic_optimization()` 函数：
 1. 确定图像尺寸类别
@@ -221,9 +221,9 @@ avx._C_bicubic.set_option('pack64', 1)
 import avx512_resize_extension as avx
 
 # 手动配置大图
-avx._C_bilinear.set_opt_flags(2)
-avx._C_bicubic.set_option('vbmi', 1)
-avx._C_bicubic.set_option('plan_cache', 1)
+avx.set_u8_bilinear_flags(2)
+avx.set_u8_bicubic_option('vbmi', 1)
+avx.set_u8_bicubic_option('plan_cache', 1)
 
 # 调整大小
 output = avx.resize(x, size=(H_out, W_out), mode='bilinear')

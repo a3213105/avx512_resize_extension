@@ -154,13 +154,17 @@ avx.print_auto_config_info()
 ```python
 import avx512_resize_extension as avx
 
-# Manually set bilinear opt_flags
-avx._C_bilinear.set_opt_flags(2)  # VERTICAL_PACK64
+# Manually set bilinear opt_flags (u8 fixed-point family)
+avx.set_u8_bilinear_flags(2)            # VERTICAL_PACK64
 
-# Manually set bicubic options
-avx._C_bicubic.set_option('vbmi', 1)
-avx._C_bicubic.set_option('pack64', 1)
-avx._C_bicubic.set_option('pad_lines', 0)
+# Manually set bicubic options (u8 fixed-point family)
+avx.set_u8_bicubic_option('vbmi', 1)
+avx.set_u8_bicubic_option('pack64', 1)
+avx.set_u8_bicubic_option('pad_lines', 0)
+
+# Float32 family has separate helpers:
+avx.set_bilinear_f32_opt_flags(2)
+avx.set_bicubic_f32_option('pack64', 1)
 ```
 
 ## Performance Impact
@@ -182,10 +186,10 @@ Based on comprehensive benchmarking:
 
 ## Testing
 
-Run the auto-configuration test:
+Auto-config behavior is exercised by the installation check and the accuracy suite:
 
 ```bash
-python tests/test_auto_config.py
+./scripts/run_verification.sh
 ```
 
 This will verify:
@@ -197,7 +201,7 @@ This will verify:
 
 ### Bilinear Auto-Configuration
 
-Location: [src/avx512_bilinear.cpp](src/avx512_bilinear.cpp#L730-L760)
+Location: [src/avx512_bilinear_u8.cpp](src/avx512_bilinear_u8.cpp) (`auto_configure_bilinear_optimization`)
 
 The `auto_configure_bilinear_optimization()` function:
 1. Determines image size category
@@ -207,7 +211,7 @@ The `auto_configure_bilinear_optimization()` function:
 
 ### Bicubic Auto-Configuration
 
-Location: [src/avx512_bicubic.cpp](src/avx512_bicubic.cpp#L580-L640)
+Location: [src/avx512_bicubic_u8.cpp](src/avx512_bicubic_u8.cpp) (`auto_configure_bicubic_optimization`); the f32 family has its own rules in [src/avx512_bicubic_fp32.cpp](src/avx512_bicubic_fp32.cpp) (see `auto_config` in `set_option`)
 
 The `auto_configure_bicubic_optimization()` function:
 1. Determines image size category
@@ -234,12 +238,12 @@ Provides:
 import avx512_resize_extension as avx
 
 # Manually configure for large images
-avx._C_bilinear.set_opt_flags(2)
-avx._C_bicubic.set_option('vbmi', 1)
-avx._C_bicubic.set_option('plan_cache', 1)
+avx.set_u8_bilinear_flags(2)
+avx.set_u8_bicubic_option('vbmi', 1)
+avx.set_u8_bicubic_option('plan_cache', 1)
 
 # Resize
-output = avx.resize(x, size=(H_out, W_out), mode='bilinear')
+output = avx.resize(x, size=(H_out, W_out), mode='bilinear_u8')
 ```
 
 **After (Auto-Config):**
@@ -275,9 +279,9 @@ If you suspect auto-configuration is not working:
    avx.print_auto_config_info()
    ```
 
-3. Verify with test script:
+3. Verify with the check script:
    ```bash
-   python tests/test_auto_config.py
+   ./scripts/run_verification.sh
    ```
 
 ### Manual Override Still Works
@@ -286,16 +290,10 @@ If you need to manually override auto-config:
 
 ```python
 # Set manual configuration after resize (will be overridden on next resize)
-avx._C_bilinear.set_opt_flags(2)
+avx.set_u8_bilinear_flags(2)
 ```
 
-Note: Manual configuration will be overridden by auto-config on the next resize operation.
-
-## References
-
-- [Optimal Configuration Guide](results/optimal_config/OPTIMAL_CONFIG_GUIDE.md)
-- [Verification Guide](VERIFICATION_GUIDE.md)
-- [Implementation Status](IMPLEMENTATION_STATUS.md)
+Note: Manual configuration will be overridden by auto-config on the next resize operation. Disable it first with `avx.set_u8_auto_config(False)` (u8) or `avx.set_bicubic_f32_auto_config(False)` (f32 bicubic) if you need a manual setting to stick.
 
 ## Version History
 

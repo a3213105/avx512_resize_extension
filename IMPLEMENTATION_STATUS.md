@@ -2,11 +2,13 @@
 
 **Updated:** 2026-12-09
 
-The package now ships only the fixed-point uint8 kernels (`_C_bilinear_u8`, `_C_bicubic_u8`). The earlier float-lookup kernels (`avx512_bilinear.cpp`, `avx512_bicubic.cpp`) have been removed; torch interception and the direct API both dispatch to the u8 kernels, and unsupported inputs fall back to PyTorch.
+The package ships two kernel families: the fixed-point uint8 kernels (`_C_bilinear_u8`, `_C_bicubic_u8`, bit-exact to PyTorch's native uint8 path) and the float kernels (`_C_bilinear_f32`, `_C_bicubic_f32`, within ~ULP of PyTorch's float path; torch interception for float32 is opt-in via `set_f32_interception(True)`). Torch interception and the direct API dispatch by dtype, and unsupported inputs fall back to PyTorch.
 
 ## Kernels
 
 - **Bilinear (u8, v0.3.0):** `src/avx512_bilinear_u8.cpp` quantizes the two-tap weights to int16 per axis and computes the horizontal/vertical passes with a `VPMULHRSW` 16-bit form (a 32-bit `VPMADDWD` kernel is the fallback). Output is bit-exact to PyTorch's CPU uint8 bilinear path (`antialias=False`).
+- **Bilinear (f32, v0.5.1):** `src/avx512_bilinear_fp32.cpp` float32 in/out with NHWC fast paths; requires both spatial axes to be resized; accepts `rgb_path="cached" | "cached_nosplit" | "legacy"`.
+- **Bicubic (f32, v0.4.1):** `src/avx512_bicubic_fp32.cpp` float32 in/out with VBMI/pack64/tile options and per-shape auto-config; may resize a single axis.
 - **Shared dispatch:** `src/avx512_resize_common.h` checks CPUID features and OS-enabled XCR0 state. AVX-512 target attributes are applied only to kernel functions; the whole extension is not compiled with global AVX-512 flags.
 
 Supported inputs remain CPU `uint8`, 4D contiguous NCHW or channels-last, 1-4 channels, and positive 2D input/output sizes. Channels-last supports 3 or 4 channels.
@@ -25,7 +27,7 @@ The Bicubic output conversion intentionally follows the suite's float-to-uint8 c
 
 ## ISA Evidence
 
-The built `_C_bilinear` and `_C_bicubic` shared libraries were inspected with `objdump`. The Bilinear row kernel and both Bicubic passes contain ZMM arithmetic; the byte-pack paths use `vpmovuswb`, an AVX-512BW instruction. Compiler flags in `setup.py` do not enable AVX-512 globally.
+The built `_C_bilinear_u8` and `_C_bicubic_u8` shared libraries were inspected with `objdump`. The Bilinear row kernel and both Bicubic passes contain ZMM arithmetic; the byte-pack paths use `vpmovuswb`, an AVX-512BW instruction. Compiler flags in `setup.py` do not enable AVX-512 globally.
 
 ## Performance Snapshot
 
@@ -54,5 +56,5 @@ Direct Bilinear calls accept `rgb_path="cached"` (default), `"cached_nosplit"`, 
 ```bash
 python setup.py build_ext --inplace
 OMP_NUM_THREADS=4 python scripts/check_accuracy.py --shape 2,3,128,128 --out 256 256
-OMP_NUM_THREADS=4 python tests/bench_latency.py --case 2,3,128,128,256,256 --iters 100
+OMP_NUM_THREADS=4 python scripts/bench_latency.py --case 2,3,128,128,256,256 --iters 100
 ```

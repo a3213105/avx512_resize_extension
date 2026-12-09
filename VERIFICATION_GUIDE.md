@@ -29,7 +29,7 @@ Note: PyTorch's direct uint8 Bicubic path uses a separate fixed-point implementa
 Run the quick benchmark:
 
 ```bash
-OMP_NUM_THREADS=4 python tests/bench_latency.py --case 2,3,128,128,256,256 --iters 100
+OMP_NUM_THREADS=4 python scripts/bench_latency.py --case 2,3,128,128,256,256 --iters 100
 ```
 
 Latest snapshot for `(1, 3, 256, 256) -> (512, 512)`:
@@ -50,8 +50,12 @@ Locate the built extension shared objects and inspect the resize kernels:
 ```bash
 nm -S -C avx512_resize_extension/_C_bilinear_u8*.so | grep -E 'resize|madd'
 nm -S -C avx512_resize_extension/_C_bicubic_u8*.so | grep -E 'resize|vertical'
+nm -S -C avx512_resize_extension/_C_bilinear_f32*.so | grep -E 'resize|bilinear'
+nm -S -C avx512_resize_extension/_C_bicubic_f32*.so | grep -E 'resize|bicubic'
 objdump -d -M intel avx512_resize_extension/_C_bilinear_u8*.so | grep -E 'zmm|vpmulhrsw|vpmaddwd'
 objdump -d -M intel avx512_resize_extension/_C_bicubic_u8*.so | grep -E 'zmm|vpmovuswb'
+objdump -d -M intel avx512_resize_extension/_C_bilinear_f32*.so | grep -E 'zmm|vgatherdps'
+objdump -d -M intel avx512_resize_extension/_C_bicubic_f32*.so | grep -E 'zmm|vgatherdps'
 ```
 
 The Bilinear row kernel and both Bicubic passes should contain ZMM arithmetic; the byte-pack paths use `vpmovuswb` (AVX-512BW). `has_avx512bw()` reports hardware and OS-state availability; it is separate from checking the compiled machine code.
