@@ -138,6 +138,17 @@ if [[ -n "$NUMA_NODES" ]]; then
     CPU_IDS=$(echo "$CPU_IDS" | sort -n | uniq | tr '\n' ' ')
 elif [[ -n "$CPU_LIST" ]]; then
     CPU_IDS=$(expand_cpus "$CPU_LIST" | tr '\n' ' ')
+    # Group the explicit CPUs by NUMA node before slicing them into
+    # per-instance chunks, so each chunk stays inside one node (avoids
+    # groups whose threads straddle the UPI link). Requires lscpu.
+    if command -v lscpu >/dev/null 2>&1; then
+        noded_ids=$(lscpu -p=CPU,NODE 2>/dev/null | grep -v '^#' \
+            | awk -F, -v list=",$(expand_cpus "$CPU_LIST" | tr '\n' ',')" \
+                'index(list, "," $1 ",") {printf "%s node%s\n", $1, $2}' \
+            | sort -k2,2 -k1,1n | awk '{printf "%s%s", sep, $1; sep=" "}')
+        [[ -n "$noded_ids" ]] && CPU_IDS="$noded_ids" && \
+            echo -e "${BLUE}NUMA-aware order: ${CPU_IDS}${NC}"
+    fi
 else
     CPU_IDS=$(lscpu -p=CPU 2>/dev/null | grep -v '^#' | sort -n | uniq | tr '\n' ' ')
     [[ -z "${CPU_IDS// }" ]] && CPU_IDS="$(seq 0 $(( $(nproc) - 1 )) )"
