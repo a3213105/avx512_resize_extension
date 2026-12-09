@@ -1,5 +1,13 @@
 /*
- * AVX-512BW Bicubic Resize for PyTorch (uint8), v0.3.0
+ * AVX-512BW Bicubic Resize for PyTorch (FP32 in/out), v0.5.0
+ *
+ * v0.5.0 (FP32): NHWC fast horizontal paths, option "nhwc_fast" (default on):
+ *   C=4 contiguous 64-byte tap loads + 4x4 lane transpose (128-bit loads at
+ *   the clamped edges), C=2 256-bit tap loads + 8x4 qword transpose (qword
+ *   gathers at the edges), C=3 shared window
+ *   load + vpermps/vpermt2ps per tap (gather fallback for windows > 48 floats).
+ *
+ * Original uint8 history (v0.3.0):
  *
  * Separable horizontal/vertical interpolation with layout-specific gathers
  * and a per-thread four-row cache.
@@ -62,6 +70,7 @@ struct Options {
     int plan_cache = -1;    // reuse tables across calls
     int tile_pixels = 0;    // column tile width in pixels (multiple of 64); 0 = full row
     int min_work_per_thread = 32768;  // output bytes; 0 = always use all threads
+    int nhwc_fast = -1;     // FP32 NHWC C=2/3/4 fast horizontal paths
 };
 static Options g_opt;
 
@@ -151,7 +160,7 @@ struct AlignedBuffer {
 enum class HPath { SingleChannel, Rgb, RgbVbmi, Rgba, TwoChannelVbmi, PerTap };
 
 struct Plan {
-    std::array<int64_t, 10> key{};
+    std::array<int64_t, 11> key{};
     HPath path = HPath::PerTap;
     int64_t ce = 1;              // channels per pixel in a row (NHWC: C, NCHW: 1)
     int64_t width_in = 0, width_out = 0;
@@ -168,10 +177,20 @@ struct Plan {
     int64_t tile_px = 0;         // pixels per column tile (multiple of px_block)
     int64_t ring_stride = 0;     // floats per ring row
     std::unique_ptr<uint8_t[]> storage;
+    // FP32 NHWC fast paths
+    int fast = 0;                        // 0 generic gather, else C
+    int64_t pxs = 0;                     // per-tap stride of px_off
+    std::vector<int32_t> px_off;         // [4][pxs] source pixel index per tap
+    std::vector<uint8_t> c4_contig;      // [groups of 4 px] taps x-1..x+2 contiguous for all 4
+    std::vector<uint8_t> c2_contig;      // [groups of 8 px] same check for C=2
+    std::vector<int32_t> c3_idx;         // [chunks][4][16] index relative to window start
+    std::vector<int32_t> c3_start;       // [chunks]
+    std::vector<uint16_t> c3_mask0, c3_mask1, c3_mask2;
+    std::vector<uint8_t> c3_mode;        // 0 gather, 1/2/3 = number of 16-float windows
 };
 
 static std::shared_ptr<const Plan> build_plan(
-    const std::array<int64_t, 10>& key, int64_t channels, bool channels_last,
+    const std::array<int64_t, 11>& key, int64_t channels, bool channels_last,
     int64_t height_in, int64_t width_in, int64_t height_out, int64_t width_out,
     bool align_corners) {
     auto plan = std::make_shared<Plan>();
@@ -240,6 +259,73 @@ static std::shared_ptr<const Plan> build_plan(
             p.max_read_end=std::max(p.max_read_end,off+1);
         }
     }
+    // FP32 NHWC fast-path tables.
+    if (channels_last && g_opt.nhwc_fast != 0 && p.ce >= 2 && p.ce <= 4) {
+        p.fast = static_cast<int>(p.ce);
+        p.pxs = padded_px;
+        p.px_off.assign(static_cast<size_t>(4 * p.pxs), 0);
+        for (int64_t x = 0; x < p.pxs; ++x) {
+            const int64_t vx = std::min(x, width_out - 1);
+            for (int tap = 0; tap < 4; ++tap)
+                p.px_off[tap * p.pxs + x] = static_cast<int32_t>(x_coords[vx][tap]);
+        }
+        auto contiguous = [&](int64_t first, int count) {
+            bool ok = true;
+            for (int j = 0; j < count; ++j)
+                for (int tap = 1; tap < 4; ++tap)
+                    ok &= p.px_off[tap * p.pxs + first + j] == p.px_off[first + j] + tap;
+            return ok;
+        };
+        if (p.ce == 2) {
+            p.c2_contig.assign(static_cast<size_t>(p.pxs / 8), 0);
+            for (int64_t g = 0; g < p.pxs / 8; ++g) p.c2_contig[g] = contiguous(g * 8, 8);
+        }
+        if (p.ce == 4) {
+            p.c4_contig.assign(static_cast<size_t>(p.pxs / 4), 0);
+            for (int64_t g = 0; g < p.pxs / 4; ++g) {
+                bool ok = true;
+                for (int j = 0; j < 4; ++j) {
+                    const int64_t x = g * 4 + j;
+                    for (int tap = 1; tap < 4; ++tap)
+                        ok &= p.px_off[tap * p.pxs + x] == p.px_off[x] + tap;
+                }
+                p.c4_contig[g] = ok;
+            }
+        } else if (p.ce == 3) {
+            const int64_t chunks = padded_work / 16;
+            const int64_t row_floats = width_in * 3;
+            p.c3_idx.assign(static_cast<size_t>(chunks * 64), 0);
+            p.c3_start.assign(static_cast<size_t>(chunks), 0);
+            p.c3_mask0.assign(static_cast<size_t>(chunks), 0);
+            p.c3_mask1.assign(static_cast<size_t>(chunks), 0);
+            p.c3_mask2.assign(static_cast<size_t>(chunks), 0);
+            p.c3_mode.assign(static_cast<size_t>(chunks), 0);
+            auto m16 = [](int64_t a) -> uint16_t {
+                return a >= 16 ? 0xFFFFu : (a <= 0 ? 0 : static_cast<uint16_t>((1u << a) - 1u)); };
+            for (int64_t g = 0; g < chunks; ++g) {
+                int64_t lo = INT64_MAX, hi = -1;
+                for (int tap = 0; tap < 4; ++tap)
+                    for (int lane = 0; lane < 16; ++lane) {
+                        const int64_t o = p.offsets[tap * p.os + g * 16 + lane];
+                        lo = std::min(lo, o); hi = std::max(hi, o);
+                    }
+                const int64_t span = hi - lo + 1;
+                const uint8_t mode = span <= 16 ? 1 : (span <= 32 ? 2 : (span <= 48 ? 3 : 0));
+                p.c3_mode[g] = mode;
+                p.c3_start[g] = static_cast<int32_t>(lo);
+                p.c3_mask0[g] = m16(row_floats - lo);
+                p.c3_mask1[g] = mode >= 2 ? m16(row_floats - lo - 16) : 0;
+                p.c3_mask2[g] = mode == 3 ? m16(row_floats - lo - 32) : 0;
+                for (int tap = 0; tap < 4; ++tap)
+                    for (int lane = 0; lane < 16; ++lane)
+                        p.c3_idx[(g * 4 + tap) * 16 + lane] =
+                            static_cast<int32_t>(p.offsets[tap * p.os + g * 16 + lane] - lo);
+            }
+            // Every chunk needs the gather fallback (heavy downscale): use the
+            // generic kernel directly, it has no per-chunk mode dispatch.
+            if (std::count(p.c3_mode.begin(), p.c3_mode.end(), uint8_t{0}) == chunks) p.fast = 0;
+        }
+    }
     // Column tiles: multiple of 64 pixels (so each tile's output starts on a 64B
     // boundary relative to the row start, and is a multiple of every px_block).
     int64_t tile = width_out;
@@ -255,9 +341,9 @@ static std::shared_ptr<const Plan> build_plan(
 static std::shared_ptr<const Plan> get_plan(
     int64_t channels, bool channels_last, int64_t height_in, int64_t width_in,
     int64_t height_out, int64_t width_out, bool align_corners) {
-    const std::array<int64_t, 10> key = {
+    const std::array<int64_t, 11> key = {
         channels, channels_last, height_in, width_in, height_out, width_out, align_corners,
-        g_opt.vbmi, g_opt.pad_lines, g_opt.tile_pixels};
+        g_opt.vbmi, g_opt.pad_lines, g_opt.tile_pixels, g_opt.nhwc_fast};
     if (g_opt.plan_cache == 0) {
         return build_plan(key, channels, channels_last, height_in, width_in,
                           height_out, width_out, align_corners);
@@ -447,8 +533,145 @@ AVX512_TARGET static void horizontal_fp32_nhwc(const float* src,const Plan& p,
         }
     }
 }
+// ---------------------------------------------------------------------------
+// FP32 NHWC fast horizontal paths (v0.5.0). Same per-tap accumulation order as
+// the generic gather path -> bit-identical output.
+// ---------------------------------------------------------------------------
+AVX512_TARGET static inline __m512 bc_acc(__m512 v0, __m512 v1, __m512 v2, __m512 v3,
+                                          const Plan& p, int64_t i) {
+    __m512 s = _mm512_setzero_ps();
+    s = madd(s, v0, _mm512_loadu_ps(p.weights + i));
+    s = madd(s, v1, _mm512_loadu_ps(p.weights + p.ws + i));
+    s = madd(s, v2, _mm512_loadu_ps(p.weights + 2 * p.ws + i));
+    s = madd(s, v3, _mm512_loadu_ps(p.weights + 3 * p.ws + i));
+    return s;
+}
+
+AVX512_TARGET static inline __m512 load4x128(const float* src, int32_t a, int32_t b, int32_t c, int32_t d) {
+    __m512 v = _mm512_castps128_ps512(_mm_loadu_ps(src + a * 4));
+    v = _mm512_insertf32x4(v, _mm_loadu_ps(src + b * 4), 1);
+    v = _mm512_insertf32x4(v, _mm_loadu_ps(src + c * 4), 2);
+    return _mm512_insertf32x4(v, _mm_loadu_ps(src + d * 4), 3);
+}
+
+// C=4: 4 output pixels per iteration. Interior groups: one 64-byte load per
+// pixel (taps x-1..x+2 are 4 adjacent RGBA pixels) + 4x4 128-bit transpose.
+// Edge groups: 128-bit loads per tap.
+AVX512_TARGET static void bc_c4(const float* src, const Plan& p, float* dst, int64_t px0, int64_t px1) {
+    const int32_t* o = p.px_off.data();
+    const int64_t s = p.pxs;
+    for (int64_t px = px0; px < px1; px += 4) {
+        __m512 t0, t1, t2, t3;
+        if (p.c4_contig[px >> 2]) {
+            const __m512 z0 = _mm512_loadu_ps(src + o[px] * 4);
+            const __m512 z1 = _mm512_loadu_ps(src + o[px + 1] * 4);
+            const __m512 z2 = _mm512_loadu_ps(src + o[px + 2] * 4);
+            const __m512 z3 = _mm512_loadu_ps(src + o[px + 3] * 4);
+            const __m512 a = _mm512_shuffle_f32x4(z0, z1, _MM_SHUFFLE(1, 0, 1, 0));
+            const __m512 b = _mm512_shuffle_f32x4(z2, z3, _MM_SHUFFLE(1, 0, 1, 0));
+            const __m512 c = _mm512_shuffle_f32x4(z0, z1, _MM_SHUFFLE(3, 2, 3, 2));
+            const __m512 d = _mm512_shuffle_f32x4(z2, z3, _MM_SHUFFLE(3, 2, 3, 2));
+            t0 = _mm512_shuffle_f32x4(a, b, _MM_SHUFFLE(2, 0, 2, 0));
+            t1 = _mm512_shuffle_f32x4(a, b, _MM_SHUFFLE(3, 1, 3, 1));
+            t2 = _mm512_shuffle_f32x4(c, d, _MM_SHUFFLE(2, 0, 2, 0));
+            t3 = _mm512_shuffle_f32x4(c, d, _MM_SHUFFLE(3, 1, 3, 1));
+        } else {
+            t0 = load4x128(src, o[px], o[px + 1], o[px + 2], o[px + 3]);
+            t1 = load4x128(src, o[s + px], o[s + px + 1], o[s + px + 2], o[s + px + 3]);
+            t2 = load4x128(src, o[2 * s + px], o[2 * s + px + 1], o[2 * s + px + 2], o[2 * s + px + 3]);
+            t3 = load4x128(src, o[3 * s + px], o[3 * s + px + 1], o[3 * s + px + 2], o[3 * s + px + 3]);
+        }
+        const int64_t i = px * 4;
+        _mm512_storeu_ps(dst + (i - px0 * 4), bc_acc(t0, t1, t2, t3, p, i));
+    }
+}
+
+// C=2: 8 output pixels per iteration.
+// Interior groups: taps x-1..x+2 are 4 adjacent pixels = 8 floats, so one
+// 256-bit load per output pixel, then an 8x4 qword transpose
+// (4 x vpermt2pd + 4 x vshuff64x2). Clamped-edge groups: 8-lane qword gathers.
+AVX512_TARGET static inline __m512d load2x256d(const float* a, const float* b) {
+    return _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_loadu_pd(reinterpret_cast<const double*>(a))),
+                              _mm256_loadu_pd(reinterpret_cast<const double*>(b)), 1);
+}
+
+AVX512_TARGET static void bc_c2(const float* src, const Plan& p, float* dst, int64_t px0, int64_t px1) {
+    const double* base = reinterpret_cast<const double*>(src);
+    const int32_t* o = p.px_off.data();
+    const int64_t s = p.pxs;
+    const __m512i i_t01 = _mm512_setr_epi64(0, 4, 8, 12, 1, 5, 9, 13);
+    const __m512i i_t23 = _mm512_setr_epi64(2, 6, 10, 14, 3, 7, 11, 15);
+    for (int64_t px = px0; px < px1; px += 8) {
+        __m512 v[4];
+        if (p.c2_contig[px >> 3]) {
+            const __m512d z01 = load2x256d(src + o[px] * 2, src + o[px + 1] * 2);
+            const __m512d z23 = load2x256d(src + o[px + 2] * 2, src + o[px + 3] * 2);
+            const __m512d z45 = load2x256d(src + o[px + 4] * 2, src + o[px + 5] * 2);
+            const __m512d z67 = load2x256d(src + o[px + 6] * 2, src + o[px + 7] * 2);
+            const __m512d x01 = _mm512_permutex2var_pd(z01, i_t01, z23); // p0-3: T0 | T1
+            const __m512d x23 = _mm512_permutex2var_pd(z01, i_t23, z23); // p0-3: T2 | T3
+            const __m512d y01 = _mm512_permutex2var_pd(z45, i_t01, z67); // p4-7: T0 | T1
+            const __m512d y23 = _mm512_permutex2var_pd(z45, i_t23, z67); // p4-7: T2 | T3
+            v[0] = _mm512_castpd_ps(_mm512_shuffle_f64x2(x01, y01, _MM_SHUFFLE(1, 0, 1, 0)));
+            v[1] = _mm512_castpd_ps(_mm512_shuffle_f64x2(x01, y01, _MM_SHUFFLE(3, 2, 3, 2)));
+            v[2] = _mm512_castpd_ps(_mm512_shuffle_f64x2(x23, y23, _MM_SHUFFLE(1, 0, 1, 0)));
+            v[3] = _mm512_castpd_ps(_mm512_shuffle_f64x2(x23, y23, _MM_SHUFFLE(3, 2, 3, 2)));
+        } else {
+            for (int tap = 0; tap < 4; ++tap) {
+                const __m256i idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(o + tap * s + px));
+                v[tap] = _mm512_castpd_ps(_mm512_i32gather_pd(idx, base, 8));
+            }
+        }
+        const int64_t i = px * 2;
+        _mm512_storeu_ps(dst + (i - px0 * 2), bc_acc(v[0], v[1], v[2], v[3], p, i));
+    }
+}
+
+// C=3: per 16-element chunk, 1-3 masked window loads shared by all 4 taps,
+// then one vpermps / vpermt2ps per tap; wide windows fall back to gather.
+AVX512_TARGET static void bc_c3(const float* src, const Plan& p, float* dst, int64_t px0, int64_t px1) {
+    const int64_t first = px0 * 3, last = px1 * 3;
+    for (int64_t i = first; i < last; i += 16) {
+        const int64_t g = i >> 4;
+        const uint8_t mode = p.c3_mode[g];
+        __m512 v[4];
+        if (mode != 0) {
+            const float* w = src + p.c3_start[g];
+            const int32_t* idx = p.c3_idx.data() + g * 64;
+            const __m512 w0 = _mm512_maskz_loadu_ps(p.c3_mask0[g], w);
+            if (mode == 1) {
+                for (int tap = 0; tap < 4; ++tap)
+                    v[tap] = _mm512_permutexvar_ps(_mm512_loadu_si512(idx + tap * 16), w0);
+            } else if (mode == 2) {
+                const __m512 w1 = _mm512_maskz_loadu_ps(p.c3_mask1[g], w + 16);
+                for (int tap = 0; tap < 4; ++tap)
+                    v[tap] = _mm512_permutex2var_ps(w0, _mm512_loadu_si512(idx + tap * 16), w1);
+            } else {   // three windows: indices 32..47 come from w2
+                const __m512 w1 = _mm512_maskz_loadu_ps(p.c3_mask1[g], w + 16);
+                const __m512 w2 = _mm512_maskz_loadu_ps(p.c3_mask2[g], w + 32);
+                const __m512i k32 = _mm512_set1_epi32(32);
+                for (int tap = 0; tap < 4; ++tap) {
+                    const __m512i ix = _mm512_loadu_si512(idx + tap * 16);
+                    v[tap] = _mm512_mask_permutexvar_ps(_mm512_permutex2var_ps(w0, ix, w1),
+                                                        _mm512_cmpge_epi32_mask(ix, k32), ix, w2);
+                }
+            }
+        } else {
+            for (int tap = 0; tap < 4; ++tap)
+                v[tap] = _mm512_i32gather_ps(_mm512_loadu_si512(p.offsets + tap * p.os + i), src, 4);
+        }
+        _mm512_storeu_ps(dst + (i - first), bc_acc(v[0], v[1], v[2], v[3], p, i));
+    }
+}
+
 AVX512_TARGET static void horizontal(const float* src,const Plan& p,float* dst,
                                       int64_t px0,int64_t px1) {
+    switch (p.fast) {
+        case 4: bc_c4(src, p, dst, px0, px1); return;
+        case 3: bc_c3(src, p, dst, px0, px1); return;
+        case 2: bc_c2(src, p, dst, px0, px1); return;
+        default: break;
+    }
     switch(p.ce) {
         case 2: horizontal_fp32_nhwc<2>(src,p,dst,px0,px1);break;
         case 3: horizontal_fp32_nhwc<3>(src,p,dst,px0,px1);break;
@@ -586,6 +809,7 @@ bool set_option(const std::string& name, int value) {
     else if (name == "plan_cache") g_opt.plan_cache = value;
     else if (name == "tile_pixels") g_opt.tile_pixels = value;
     else if (name == "min_work_per_thread") g_opt.min_work_per_thread = value;
+    else if (name == "nhwc_fast") g_opt.nhwc_fast = value;
     else if (name == "auto_config") {
         g_auto_config_enabled.store(value != 0, std::memory_order_relaxed);
     }
@@ -743,10 +967,10 @@ torch::Tensor avx512_bicubic_resize_py(
 
 bool check_avx512bw() { return avx512_resize::has_avx512bw(); }
 
-std::string get_version() { return "0.4.1-fp32-nhwc"; }
+std::string get_version() { return "0.5.0-fp32-nhwc"; }
 
 std::string get_build_info() {
-    std::string info = "PyTorch Resize AVX-512 Extension (Bicubic) v0.4.0-fp32\n";
+    std::string info = "PyTorch Resize AVX-512 Extension (Bicubic) v0.5.0-fp32\n";
     info += "AVX-512BW kernels: target-attributed and runtime-dispatched\n";
     info += std::string("AVX512-VBMI paths: ") + (avx512_resize::has_avx512vbmi() ? "available" : "not available") + "\n";
 #if defined(__GNUC__)
@@ -765,7 +989,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "AVX-512BW optimized bicubic resize for float32 tensors",
           py::arg("input"), py::arg("output_size"), py::arg("align_corners"));
     m.def("set_option", &bicubic::set_option,
-          "Ablation: vbmi | pack64 | pad_lines | plan_cache | tile_pixels | min_work_per_thread | auto_config",
+          "Ablation: vbmi | pack64 | pad_lines | plan_cache | tile_pixels | min_work_per_thread | nhwc_fast | auto_config",
           py::arg("name"), py::arg("value"));
     m.def("set_auto_config", &bicubic::set_auto_config_enabled,
           "Enable/disable the per-call auto-configure (sweeps disable it)",

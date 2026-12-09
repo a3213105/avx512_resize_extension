@@ -1,5 +1,10 @@
 /*
- * AVX-512BW Optimized Bilinear Resize for PyTorch  (v0.4.1)
+ * AVX-512BW Optimized Bilinear Resize for PyTorch  (v0.6.0, FP32 in/out)
+ *
+ * v0.6.0 (FP32): NHWC fast horizontal paths, selected by rgb_path != "legacy":
+ *   C=4 256-bit pair load + lane transpose, C=2 128-bit pair load + vpermt2pd,
+ *   C=3 window load + vpermps/vpermt2ps (gather fallback for windows > 48 floats).
+ *   rgb_path="legacy" keeps the generic per-element FP32 gather for A/B tests.
  *
  * AVX-512 bilinear kernels for CPU uint8 tensors.
  *
@@ -221,8 +226,242 @@ AVX512_TARGET static void fp32_horizontal_nhwc(const float* src, float* dst,
         }
     }
 }
+
+// ============================================================================
+// FP32 NHWC fast paths (v0.6.0)
+//   C=4: one 256-bit load per output pixel ([L R] adjacent RGBA pixels),
+//        128-bit lane transpose, no gather.
+//   C=2: 64-bit pixel pairs: 128-bit [L R] loads + vpermt2pd, no gather
+//        (8-lane qword gathers only when W_in < 2).
+//   C=3: per 16-element chunk, 1-3 masked contiguous window loads + vpermps /
+//        vpermt2ps; chunks whose window exceeds 48 floats fall back to gather.
+// Arithmetic per element is identical to the generic path (l*(1-wr) + r*wr),
+// so output is bit-identical.
+// ============================================================================
+struct Fp32NhwcLookup {
+    int path = 0;                    // 0 = generic gather, else C
+    int64_t row_floats = 0;
+    AlignedVec<int32_t> c4_off;      // [padded px] float offset of the 8-float window
+    AlignedVec<uint16_t> c4_edge;    // [groups of 4 px] element lanes taking left from high half
+    AlignedVec<int32_t> c2_left;     // [padded px] left pixel index
+    AlignedVec<int32_t> c2_right;    // [padded px] right pixel index
+    AlignedVec<int32_t> c2_off;      // [padded px] float offset of the 4-float [L R] window
+    AlignedVec<uint8_t> c2_edge;     // [groups of 8 px] qword lanes taking left from high half
+    AlignedVec<int32_t> c3_idx;      // [chunks][16] left index relative to window start
+    AlignedVec<int32_t> c3_start;    // [chunks] window start (float offset)
+    AlignedVec<uint16_t> c3_step;    // [chunks] lanes whose right = left + 3
+    AlignedVec<uint16_t> c3_mask0;   // [chunks] load masks
+    AlignedVec<uint16_t> c3_mask1;
+    AlignedVec<uint16_t> c3_mask2;
+    AlignedVec<uint8_t> c3_mode;     // 0 gather, 1/2/3 = number of 16-float windows
+    int64_t c3_perm1 = 0, c3_perm2 = 0, c3_gather = 0;
+};
+
+static inline uint16_t lane_mask16(int64_t avail) {
+    if (avail >= 16) return 0xFFFFu;
+    if (avail <= 0) return 0;
+    return static_cast<uint16_t>((1u << avail) - 1u);
+}
+
+Fp32NhwcLookup build_fp32_nhwc_lookup(const BilinearXLookup& lk, int64_t channels,
+                                      int64_t width_in, int64_t width_out, int64_t padded_work) {
+    Fp32NhwcLookup f;
+    f.row_floats = width_in * channels;
+    const int64_t padded_px = padded_work / channels + 16;
+    auto left_px = [&](int64_t e) { return lk.left_byte[e] / channels; };
+    auto right_px = [&](int64_t e) { return lk.right_byte[e] / channels; };
+    if (channels == 4 && width_in >= 2) {
+        f.path = 4;
+        f.c4_off.assign(static_cast<size_t>(padded_px), 0);
+        f.c4_edge.assign(static_cast<size_t>(padded_px / 4 + 1), 0);
+        for (int64_t p = 0; p < padded_px; ++p) {
+            const int64_t e = std::min(p * 4, padded_work - 4);
+            const int64_t l = left_px(e), r = right_px(e);
+            if (r == l + 1) {
+                f.c4_off[p] = static_cast<int32_t>(l * 4);
+            } else if (r == l && l >= 1) {
+                f.c4_off[p] = static_cast<int32_t>((l - 1) * 4);
+                f.c4_edge[p / 4] = static_cast<uint16_t>(f.c4_edge[p / 4] | (0xFu << ((p % 4) * 4)));
+            } else {
+                throw std::logic_error("C=4 path: right pixel must be left or left + 1");
+            }
+            if (f.c4_off[p] + 8 > f.row_floats) throw std::logic_error("C=4 window exceeds row");
+        }
+    } else if (channels == 2) {
+        f.path = 2;
+        f.c2_left.assign(static_cast<size_t>(padded_px), 0);
+        f.c2_right.assign(static_cast<size_t>(padded_px), 0);
+        for (int64_t p = 0; p < padded_px; ++p) {
+            const int64_t e = std::min(p * 2, padded_work - 2);
+            f.c2_left[p] = static_cast<int32_t>(left_px(e));
+            f.c2_right[p] = static_cast<int32_t>(right_px(e));
+        }
+        if (width_in >= 2) {   // pair-load variant: no gather at all
+            f.c2_off.assign(static_cast<size_t>(padded_px), 0);
+            f.c2_edge.assign(static_cast<size_t>(padded_px / 8 + 1), 0);
+            for (int64_t p = 0; p < padded_px; ++p) {
+                const int64_t l = f.c2_left[p], r = f.c2_right[p];
+                if (r == l + 1) f.c2_off[p] = static_cast<int32_t>(l * 2);
+                else if (r == l && l >= 1) {
+                    f.c2_off[p] = static_cast<int32_t>((l - 1) * 2);
+                    f.c2_edge[p / 8] = static_cast<uint8_t>(f.c2_edge[p / 8] | (1u << (p % 8)));
+                } else throw std::logic_error("C=2 path: right pixel must be left or left + 1");
+                if (f.c2_off[p] + 4 > f.row_floats) throw std::logic_error("C=2 window exceeds row");
+            }
+        }
+    } else if (channels == 3) {
+        f.path = 3;
+        const int64_t chunks = padded_work / 16;
+        f.c3_idx.assign(static_cast<size_t>(chunks * 16), 0);
+        f.c3_start.assign(static_cast<size_t>(chunks), 0);
+        f.c3_step.assign(static_cast<size_t>(chunks), 0);
+        f.c3_mask0.assign(static_cast<size_t>(chunks), 0);
+        f.c3_mask1.assign(static_cast<size_t>(chunks), 0);
+        f.c3_mask2.assign(static_cast<size_t>(chunks), 0);
+        f.c3_mode.assign(static_cast<size_t>(chunks), 0);
+        for (int64_t g = 0; g < chunks; ++g) {
+            int64_t lo = INT64_MAX, hi = -1;
+            for (int lane = 0; lane < 16; ++lane) {
+                const int64_t e = g * 16 + lane;
+                lo = std::min({lo, lk.left_byte[e], lk.right_byte[e]});
+                hi = std::max({hi, lk.left_byte[e], lk.right_byte[e]});
+            }
+            const int64_t span = hi - lo + 1;
+            uint8_t mode = span <= 16 ? 1 : (span <= 32 ? 2 : (span <= 48 ? 3 : 0));
+            f.c3_mode[g] = mode;
+            if (mode == 1) ++f.c3_perm1; else if (mode >= 2) ++f.c3_perm2; else ++f.c3_gather;
+            f.c3_start[g] = static_cast<int32_t>(lo);
+            const int64_t avail = f.row_floats - lo;
+            f.c3_mask0[g] = lane_mask16(avail);
+            f.c3_mask1[g] = mode >= 2 ? lane_mask16(avail - 16) : 0;
+            f.c3_mask2[g] = mode == 3 ? lane_mask16(avail - 32) : 0;
+            uint16_t step = 0;
+            for (int lane = 0; lane < 16; ++lane) {
+                const int64_t e = g * 16 + lane;
+                const int64_t d = lk.right_byte[e] - lk.left_byte[e];
+                if (d != 0 && d != 3) throw std::logic_error("C=3 path: right must be left or left + 3");
+                if (d == 3) step = static_cast<uint16_t>(step | (1u << lane));
+                f.c3_idx[g * 16 + lane] = static_cast<int32_t>(lk.left_byte[e] - lo);
+            }
+            f.c3_step[g] = step;
+        }
+        if (f.c3_perm1 + f.c3_perm2 == 0) f.path = 0;   // all-gather: use the generic kernel
+    }
+    return f;
+}
+
+AVX512_TARGET static inline __m512 bl_lerp(__m512 l, __m512 r, const float* wr_ptr) {
+    const __m512 wr = _mm512_load_ps(wr_ptr);
+    const __m512 wl = _mm512_sub_ps(_mm512_set1_ps(1.f), wr);
+    return _mm512_add_ps(_mm512_mul_ps(l, wl), _mm512_mul_ps(r, wr));
+}
+
+AVX512_TARGET static inline void bl_store(float* dst, int64_t i, int64_t n, __m512 v) {
+    if (i + 16 <= n) _mm512_storeu_ps(dst + i, v);
+    else _mm512_mask_storeu_ps(dst + i, lane_mask16(n - i), v);
+}
+
+AVX512_TARGET static inline __m512 load_pair256(const float* a, const float* b) {
+    const __m512d lo = _mm512_castpd256_pd512(_mm256_loadu_pd(reinterpret_cast<const double*>(a)));
+    return _mm512_castpd_ps(_mm512_insertf64x4(lo, _mm256_loadu_pd(reinterpret_cast<const double*>(b)), 1));
+}
+
+// C=4: 4 output pixels (16 floats) per iteration, 4 x 256-bit loads.
+AVX512_TARGET static void bl_c4_row(const float* src, float* dst, int64_t n,
+                                    const BilinearXLookup& lk, const Fp32NhwcLookup& f) {
+    const int32_t* off = f.c4_off.data();
+    const uint16_t* edge = f.c4_edge.data();
+    for (int64_t i = 0; i < n; i += 16) {
+        const int64_t px = i >> 2;
+        const __m512 a = load_pair256(src + off[px], src + off[px + 1]);     // [L0 R0 L1 R1]
+        const __m512 b = load_pair256(src + off[px + 2], src + off[px + 3]); // [L2 R2 L3 R3]
+        __m512 left = _mm512_shuffle_f32x4(a, b, _MM_SHUFFLE(2, 0, 2, 0));
+        const __m512 right = _mm512_shuffle_f32x4(a, b, _MM_SHUFFLE(3, 1, 3, 1));
+        left = _mm512_mask_blend_ps(static_cast<__mmask16>(edge[px >> 2]), left, right);
+        bl_store(dst, i, n, bl_lerp(left, right, lk.weight_right.data() + i));
+    }
+}
+
+// C=2: 8 output pixels (16 floats) per iteration.
+// Pair load: the right pixel is left or left + 1, so one 128-bit load at the
+// left pixel gives [L0 L1 R0 R1] (one qword per pixel side). 8 x 128-bit loads
+// + 2 x vpermt2pd split left/right; clamped-edge pixels load one pixel earlier
+// and take left from the high qword. W_in < 2: 8-lane qword gathers.
+AVX512_TARGET static inline __m512d load4x128d(const float* s, const int32_t* o) {
+    __m512 v = _mm512_castps128_ps512(_mm_loadu_ps(s + o[0]));
+    v = _mm512_insertf32x4(v, _mm_loadu_ps(s + o[1]), 1);   // AVX512F (no DQ needed)
+    v = _mm512_insertf32x4(v, _mm_loadu_ps(s + o[2]), 2);
+    return _mm512_castps_pd(_mm512_insertf32x4(v, _mm_loadu_ps(s + o[3]), 3));
+}
+
+AVX512_TARGET static void bl_c2_row(const float* src, float* dst, int64_t n,
+                                    const BilinearXLookup& lk, const Fp32NhwcLookup& f) {
+    if (!f.c2_off.empty()) {
+        const __m512i even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        const __m512i odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        for (int64_t i = 0; i < n; i += 16) {
+            const int64_t px = i >> 1;
+            const __m512d a = load4x128d(src, f.c2_off.data() + px);       // [L R] p0..p3
+            const __m512d b = load4x128d(src, f.c2_off.data() + px + 4);   // [L R] p4..p7
+            const __m512d r = _mm512_permutex2var_pd(a, odd, b);
+            const __m512d l = _mm512_mask_blend_pd(f.c2_edge[px >> 3], _mm512_permutex2var_pd(a, even, b), r);
+            bl_store(dst, i, n, bl_lerp(_mm512_castpd_ps(l), _mm512_castpd_ps(r), lk.weight_right.data() + i));
+        }
+        return;
+    }
+    const double* base = reinterpret_cast<const double*>(src);
+    for (int64_t i = 0; i < n; i += 16) {
+        const int64_t px = i >> 1;
+        const __m256i li = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(f.c2_left.data() + px));
+        const __m256i ri = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(f.c2_right.data() + px));
+        const __m512 left = _mm512_castpd_ps(_mm512_i32gather_pd(li, base, 8));
+        const __m512 right = _mm512_castpd_ps(_mm512_i32gather_pd(ri, base, 8));
+        bl_store(dst, i, n, bl_lerp(left, right, lk.weight_right.data() + i));
+    }
+}
+
+// C=3: per 16-element chunk, contiguous window load + permute.
+AVX512_TARGET static void bl_c3_row(const float* src, float* dst, int64_t n,
+                                    const BilinearXLookup& lk, const Fp32NhwcLookup& f) {
+    const __m512i three = _mm512_set1_epi32(3);
+    for (int64_t i = 0, g = 0; i < n; i += 16, ++g) {
+        __m512 left, right;
+        const uint8_t mode = f.c3_mode[g];
+        if (mode != 0) {
+            const float* w = src + f.c3_start[g];
+            const __m512i il = _mm512_load_si512(f.c3_idx.data() + g * 16);
+            const __m512i ir = _mm512_mask_add_epi32(il, f.c3_step[g], il, three);
+            const __m512 w0 = _mm512_maskz_loadu_ps(f.c3_mask0[g], w);
+            if (mode == 1) {
+                left = _mm512_permutexvar_ps(il, w0);
+                right = _mm512_permutexvar_ps(ir, w0);
+            } else {
+                const __m512 w1 = _mm512_maskz_loadu_ps(f.c3_mask1[g], w + 16);
+                left = _mm512_permutex2var_ps(w0, il, w1);
+                right = _mm512_permutex2var_ps(w0, ir, w1);
+                if (mode == 3) {   // indices 32..47 come from the third window
+                    const __m512 w2 = _mm512_maskz_loadu_ps(f.c3_mask2[g], w + 32);
+                    const __m512i k32 = _mm512_set1_epi32(32);
+                    left = _mm512_mask_permutexvar_ps(left, _mm512_cmpge_epi32_mask(il, k32), il, w2);
+                    right = _mm512_mask_permutexvar_ps(right, _mm512_cmpge_epi32_mask(ir, k32), ir, w2);
+                }
+            }
+        } else {
+            left = _mm512_i32gather_ps(_mm512_load_si512(lk.left_dword.data() + i), src, 4);
+            right = _mm512_i32gather_ps(_mm512_load_si512(lk.right_dword.data() + i), src, 4);
+        }
+        bl_store(dst, i, n, bl_lerp(left, right, lk.weight_right.data() + i));
+    }
+}
+
 AVX512_TARGET static void fp32_horizontal_row(const float* src, float* dst,
-    int64_t n, const BilinearXLookup& lk, int channels) {
+    int64_t n, const BilinearXLookup& lk, int channels, const Fp32NhwcLookup& fast) {
+    switch (fast.path) {
+        case 4: bl_c4_row(src, dst, n, lk, fast); return;
+        case 3: bl_c3_row(src, dst, n, lk, fast); return;
+        case 2: bl_c2_row(src, dst, n, lk, fast); return;
+        default: break;
+    }
     switch(channels) {
         case 2: fp32_horizontal_nhwc<2>(src,dst,n,lk);return;
         case 3: fp32_horizontal_nhwc<3>(src,dst,n,lk);return;
@@ -641,6 +880,7 @@ struct ResizePlan {
     BilinearXLookup x_lookup;
     RgbBlockLookup rgb_lookup;
     C2Lookup c2_lookup;
+    Fp32NhwcLookup fast;          // FP32 NHWC C=2/3/4 fast paths
     std::vector<int64_t> top_off;
     std::vector<int64_t> bottom_off;
     std::vector<float> weight_top;
@@ -716,6 +956,9 @@ ResizePlan build_resize_plan(
     if (plan.use_c2) {
         plan.c2_lookup = build_c2_lookup(plan.x_lookup, width_in, width_out);
         cols = std::max(cols, plan.c2_lookup.blocks * 32);
+    }
+    if (channels_last && rgb_path != RGB_PATH_LEGACY && channels >= 2 && channels <= 4) {
+        plan.fast = build_fp32_nhwc_lookup(plan.x_lookup, channels, width_in, width_out, padded_work);
     }
     plan.row_stride = compute_row_stride(cols);
     const int64_t input_row_bytes = width_in * (channels_last ? channels : 1);
@@ -798,7 +1041,7 @@ void bilinear_resize_kernel_impl(
             if (cache_key1 == input_offset) return 1;
             const int slot = cache_key0 != preserve_key ? 0 : 1;
             float* cache = slot == 0 ? cache0 : cache1;
-              fp32_horizontal_row(input + input_offset, cache, row_work, plan.x_lookup, channels_last ? static_cast<int>(plan.channels) : 1);
+              fp32_horizontal_row(input + input_offset, cache, row_work, plan.x_lookup, channels_last ? static_cast<int>(plan.channels) : 1, plan.fast);
             if (slot == 0) cache_key0 = input_offset;
             else cache_key1 = input_offset;
             return slot;
@@ -941,10 +1184,10 @@ bool check_avx512bw() { return avx512_resize::has_avx512bw(); }
 void set_opt_flags(int flags) { g_opt_flags.store(flags & OPT_ALL, std::memory_order_relaxed); }
 int get_opt_flags() { return g_opt_flags.load(std::memory_order_relaxed); }
 
-std::string get_version() { return "0.5.1-fp32-nhwc"; }
+std::string get_version() { return "0.6.0-fp32-nhwc"; }
 
 std::string get_build_info() {
-    std::string info = "PyTorch Resize AVX-512 Extension (Bilinear) v0.5.0-fp32\n";
+    std::string info = "PyTorch Resize AVX-512 Extension (Bilinear) v0.6.0-fp32\n";
     info += "AVX-512BW kernels: target-attributed and runtime-dispatched\n";
 #if defined(__GNUC__)
     info += "Compiler: GCC " + std::to_string(__GNUC__) + "." +
