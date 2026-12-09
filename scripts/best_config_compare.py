@@ -272,7 +272,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--results-dir", default=str(
-        parent_dir / "results" / "best_config_compare"))
+        parent_dir / "results"))
     parser.add_argument("--worker", action="store_true",
                         help=argparse.SUPPRESS)
     parser.add_argument("--csv-out", default=None, help=argparse.SUPPRESS)
@@ -284,9 +284,9 @@ def main():
                             args.warmup, args.iters, args.csv_out))
 
     cases = QUICK_CASES if args.quick else TEST_CASES
-    out_dir = Path(args.results_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir = Path(args.results_dir) / f"best_config_compare_{tag}"
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     csv_paths = []
     for t in args.threads:

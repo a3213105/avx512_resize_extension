@@ -6,6 +6,8 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_ROOT"
+export PYTHONDONTWRITEBYTECODE=1   # keep __pycache__ out of the tree
+# Results land in results/optimal_config_<timestamp>/ (one dir per run)
 
 echo "Testing optimization configuration search..."
 echo ""
@@ -31,7 +33,7 @@ echo ""
 # Test 4: Combined bilinear rgb_path and opt_flag
 echo "Test 4: Combined bilinear rgb_path and opt_flag"
 echo "-----------------------------------------------"
-python "$SCRIPT_DIR/find_optimal_config.py" --results-dir "results/test_opt_config"
+python "$SCRIPT_DIR/find_optimal_config.py" --results-dir "$PROJECT_ROOT/results"
 echo ""
 
 echo "All tests completed successfully!"

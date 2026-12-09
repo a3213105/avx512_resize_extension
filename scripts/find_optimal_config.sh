@@ -18,6 +18,7 @@ PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_ROOT"
 
 PYTHON_CMD=${PYTHON_CMD:-$(command -v python3 || command -v python)}
+export PYTHONDONTWRITEBYTECODE=1   # keep __pycache__ out of the tree
 
 # Colors
 RED='\033[0;31m'
@@ -26,8 +27,9 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
-# Results directory
-RESULTS_DIR="$PROJECT_ROOT/results/optimal_config"
+# Results directory: one timestamped run directory per invocation under results/
+RUN_STAMP="$(date +%Y%m%d_%H%M%S)"
+RESULTS_DIR="$PROJECT_ROOT/results/optimal_config_${RUN_STAMP}"
 mkdir -p "$RESULTS_DIR"
 CSV_OUT="$RESULTS_DIR/optimal_all.csv"
 SUMMARY_OUT="$RESULTS_DIR/optimal_all_summary.txt"
@@ -75,8 +77,7 @@ fi
 echo -e "${GREEN}✓ Prerequisites checked${NC}"
 echo ""
 
-# Fresh cumulative result set for this run.
-rm -f "$CSV_OUT" "$SUMMARY_OUT"
+# Fresh timestamped run directory for this run (nothing is overwritten).
 
 # Build the extra python args.
 PY_ARGS=(--csv-out "$CSV_OUT" --summary-out "$SUMMARY_OUT" --modes $MODES)

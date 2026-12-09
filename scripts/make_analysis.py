@@ -31,8 +31,16 @@ COLS = ("case", "size/scale/layout", "auto(ms)", "best(ms)", "winner knob",
         "Δ auto", "x torch-u8")
 
 
+def latest_csv():
+    """Return (csv_path, run_dir) of the most recent optimal_config_* run."""
+    runs = sorted((ROOT / "results").glob("optimal_config_*/optimal_all.csv"))
+    if not runs:
+        sys.exit("no results found under results/optimal_config_*/optimal_all.csv")
+    return runs[-1], runs[-1].parent
+
+
 def main():
-    csv_path = ROOT / "results/optimal_config/optimal_all.csv"
+    csv_path, run_dir = latest_csv()
     rows = [r for r in csv.DictReader(open(csv_path))
             if r["mode"] in foc.MODES and r["source"] == "kernel"]
     best, dflt = {}, {}
@@ -49,7 +57,7 @@ def main():
     P = L.append
     P("# AVX-512 Resize — per-case optimum & runtime auto-config default analysis")
     P("")
-    P("Generates from `results/optimal_config/optimal_all.csv` "
+    P("Generates from `" + str(csv_path.relative_to(ROOT)) + "` "
       f"({len(rows)} kernel rows). Methods: for each (case, mode, OMP threads) we")
     P("pin ONE knob at a time (auto-config off for keyed modes) and keep the fastest.")
     P("`auto` = the runtime per-call auto-config value (production default). "
@@ -149,7 +157,7 @@ def main():
     P("Recommended rule: `opt_flag=3` always; `mpb = 262144 if out_px*C*N ≥ 2MiB")
     P("else 65536 if ≥ 256KiB else 16384` (and keep 16384 as the T=1 default).")
     P("")
-    out = ROOT / "results/optimal_config/OPTIMAL_CONFIG_ANALYSIS.md"
+    out = run_dir / "OPTIMAL_CONFIG_ANALYSIS.md"
     out.write_text("\n".join(L) + "\n")
     print("wrote", out, len(L), "lines")
 

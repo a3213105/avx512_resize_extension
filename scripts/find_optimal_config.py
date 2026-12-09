@@ -386,7 +386,9 @@ def main():
     parser = argparse.ArgumentParser(
         description="Find the optimal AVX-512 resize configuration (f32 + u8)")
     parser.add_argument("--results-dir", type=str,
-                        default=str(parent_dir / "results" / "optimal_config"))
+                        default=str(parent_dir / "results"),
+                        help="Base results dir; a per-run timestamped "
+                             "subdirectory is created inside it")
     parser.add_argument("--quick", action="store_true",
                         help="Run only a small representative subset of cases")
     parser.add_argument("--modes", nargs="+", default=MODES, choices=MODES,
@@ -407,8 +409,9 @@ def main():
     args = parser.parse_args()
 
     results_dir = Path(args.results_dir)
-    results_dir.mkdir(parents=True, exist_ok=True)
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    results_dir = results_dir / f"optimal_config_{run_id}"
+    results_dir.mkdir(parents=True, exist_ok=True)
     results_file = Path(args.csv_out) if args.csv_out \
         else results_dir / f"optimal_{run_id}.csv"
     summary_file = Path(args.summary_out) if args.summary_out \

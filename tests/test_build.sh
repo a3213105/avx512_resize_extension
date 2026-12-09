@@ -10,6 +10,12 @@ echo "========================================="
 # Check Python
 echo "Checking Python..."
 PYTHON_CMD=${PYTHON_CMD:-$(command -v python3 || command -v python)}
+export PYTHONDONTWRITEBYTECODE=1   # keep __pycache__ out of the tree
+
+# Intermediate build artifacts go under test_tmp/ (gitignored)
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP_DIR="$PROJECT_ROOT/test_tmp"
+mkdir -p "$TMP_DIR"
 $PYTHON_CMD --version
 
 # Check PyTorch
@@ -27,7 +33,7 @@ fi
 # Try to build
 echo ""
 echo "Attempting to build extension..."
-$PYTHON_CMD setup.py build_ext --inplace
+$PYTHON_CMD setup.py build_ext --inplace --build-base "$TMP_DIR/build"
 
 # Test import
 echo ""

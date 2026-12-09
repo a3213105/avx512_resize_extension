@@ -134,5 +134,8 @@ dmypy.json
 .DS_Store
 Thumbs.db
 
+# Test intermediates (build dirs, scratch logs, pycache-style byproducts)
+test_tmp/
+
 # Local benchmark results
 results/

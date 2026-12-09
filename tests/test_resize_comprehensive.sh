@@ -20,6 +20,11 @@ cd "$PROJECT_ROOT"
 PYTHON_CMD=${PYTHON_CMD:-python}
 ACCURACY_TOLERANCE=${ACCURACY_TOLERANCE:-1}
 BENCH_ITERS=${BENCH_ITERS:-100}
+export PYTHONDONTWRITEBYTECODE=1   # keep __pycache__ out of the tree
+
+# Scratch/intermediate files live here (fixed dir, easy to delete later)
+TMP_LOG_DIR="$PROJECT_ROOT/test_tmp"
+mkdir -p "$TMP_LOG_DIR"
 
 # Results tracking
 TOTAL_TESTS=0
@@ -103,14 +108,14 @@ run_accuracy_test() {
     TOTAL_TESTS=$((TOTAL_TESTS + 1))
     print_info "Running: $name"
 
-    if $PYTHON_CMD tests/check_accuracy.py $args --tolerance $ACCURACY_TOLERANCE > /tmp/accuracy_test_$$.log 2>&1; then
+    if $PYTHON_CMD tests/check_accuracy.py $args --tolerance $ACCURACY_TOLERANCE > "$TMP_LOG_DIR/accuracy_test_$$.log" 2>&1; then
         PASSED_TESTS=$((PASSED_TESTS + 1))
         print_success "$name - PASS"
         return 0
     else
         FAILED_TESTS=$((FAILED_TESTS + 1))
         print_error "$name - FAIL"
-        cat /tmp/accuracy_test_$$.log | tail -20
+        cat "$TMP_LOG_DIR/accuracy_test_$$.log" | tail -20
         return 1
     fi
 }
@@ -123,15 +128,15 @@ run_benchmark_test() {
     TOTAL_TESTS=$((TOTAL_TESTS + 1))
     print_info "Running: $name"
 
-    if $PYTHON_CMD tests/bench_latency.py $args --iters $BENCH_ITERS > /tmp/benchmark_test_$$.log 2>&1; then
+    if $PYTHON_CMD tests/bench_latency.py $args --iters $BENCH_ITERS > "$TMP_LOG_DIR/benchmark_test_$$.log" 2>&1; then
         PASSED_TESTS=$((PASSED_TESTS + 1))
         print_success "$name - PASS"
-        cat /tmp/benchmark_test_$$.log
+        cat "$TMP_LOG_DIR/benchmark_test_$$.log"
         return 0
     else
         FAILED_TESTS=$((FAILED_TESTS + 1))
         print_error "$name - FAIL"
-        cat /tmp/benchmark_test_$$.log | tail -20
+        cat "$TMP_LOG_DIR/benchmark_test_$$.log" | tail -20
         return 1
     fi
 }

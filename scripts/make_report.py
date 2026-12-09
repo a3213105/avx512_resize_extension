@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-case optimal-config report from results/optimal_config/optimal_all.csv."""
+"""Per-case optimal-config report from the latest results/optimal_config_* run."""
 import csv
 import importlib.util
 from collections import defaultdict
@@ -7,7 +7,16 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 ROOT = HERE.parent
-CSV = ROOT / "results/optimal_config/optimal_all.csv"
+def latest_run():
+    """Return the most recent optimal_config_* run directory."""
+    import sys
+    runs = sorted((ROOT / "results").glob("optimal_config_*/optimal_all.csv"))
+    if not runs:
+        sys.exit("no results found under results/optimal_config_*/optimal_all.csv")
+    return runs[-1].parent
+
+
+CSV = latest_run() / "optimal_all.csv"
 
 spec = importlib.util.spec_from_file_location("foc", HERE / "find_optimal_config.py")
 m = importlib.util.module_from_spec(spec)
@@ -66,7 +75,7 @@ def main():
                 P(f"{k[0]:28s} {bucket(k[0]):11s} "
                   f"{d:10.4f} {v:10.4f} {tag:26s} "
                   f"{gain:+7.1f}% {sp:6.1f}x")
-    out = ROOT / "results/optimal_config/REPORT_per_case.txt"
+    out = CSV.parent / "REPORT_per_case.txt"
     out.write_text("\n".join(L) + "\n")
     print(f"wrote {out}")
     print("\n".join(L[:20]))
