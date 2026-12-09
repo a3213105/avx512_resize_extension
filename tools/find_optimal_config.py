@@ -42,72 +42,11 @@ sys.path.insert(0, str(parent_dir))
 import torch
 import avx512_resize_extension as avx
 
-# ---------------------------------------------------------------------------
-# Test geometries (name, N, C, H_in, W_in, H_out, W_out, layout)
-# ---------------------------------------------------------------------------
-TEST_CASES = [
-    # Small images (upsampling)
-    ("cifar_32_nchw", 1, 3, 32, 32, 64, 64, "nchw"),
-    ("small_64_nchw", 1, 3, 64, 64, 128, 128, "nchw"),
-    ("small_nchw", 1, 3, 256, 256, 512, 512, "nchw"),
-
-    # Small images (downsampling)
-    ("cifar_64_nchw", 1, 3, 64, 64, 32, 32, "nchw"),
-    ("small_128_nchw", 1, 3, 128, 128, 64, 64, "nchw"),
-    ("small_512_nchw", 1, 3, 512, 512, 256, 256, "nchw"),
-
-    # ImageNet sizes (classification)
-    ("imagenet_224_nchw", 1, 3, 256, 256, 224, 224, "nchw"),
-    ("imagenet_299_nchw", 1, 3, 320, 320, 299, 299, "nchw"),
-    ("imagenet_224_nhwc", 1, 3, 256, 256, 224, 224, "nhwc"),
-    ("imagenet_224_up_nchw", 1, 3, 224, 224, 256, 256, "nchw"),
-    ("imagenet_224_up_nhwc", 1, 3, 224, 224, 256, 256, "nhwc"),
-
-    # Medium sizes
-    ("medium_384_nchw", 1, 3, 512, 512, 384, 384, "nchw"),
-    ("medium_nchw", 1, 3, 720, 1280, 1080, 1920, "nchw"),
-    ("medium_nhwc", 1, 3, 720, 1280, 1080, 1920, "nhwc"),
-    ("medium_1080_nchw", 1, 3, 1080, 1920, 720, 1280, "nchw"),
-    ("medium_1080_nhwc", 1, 3, 1080, 1920, 720, 1280, "nhwc"),
-
-    # Large sizes
-    ("large_768_nchw", 1, 3, 1024, 1024, 768, 768, "nchw"),
-    ("large_nchw", 1, 3, 1080, 1920, 2160, 3840, "nchw"),
-    ("large_2160_nchw", 1, 3, 2160, 3840, 1080, 1920, "nchw"),
-
-    # Detection / segmentation
-    ("yolo_640_nchw", 1, 3, 1280, 1280, 640, 640, "nchw"),
-    ("detection_800_nchw", 1, 3, 1024, 1333, 800, 1333, "nchw"),
-    ("yolo_640_up_nchw", 1, 3, 640, 640, 1280, 1280, "nchw"),
-    ("detection_800_up_nchw", 1, 3, 800, 1333, 1024, 1333, "nchw"),
-
-    # Batch processing
-    ("batch_nchw", 4, 3, 720, 1280, 1080, 1920, "nchw"),
-    ("batch_1080_nchw", 4, 3, 1080, 1920, 720, 1280, "nchw"),
-
-    # Video / photo -> model sizes
-    ("video_720p_to_224_nchw", 1, 3, 720, 1280, 224, 224, "nchw"),
-    ("video_720p_to_640_nchw", 1, 3, 720, 1280, 640, 640, "nchw"),
-    ("video_720p_to_800_nchw", 1, 3, 720, 1280, 800, 1333, "nchw"),
-    ("video_1080p_to_224_nchw", 1, 3, 1080, 1920, 224, 224, "nchw"),
-    ("video_1080p_to_640_nchw", 1, 3, 1080, 1920, 640, 640, "nchw"),
-    ("video_4k_to_224_nchw", 1, 3, 2160, 3840, 224, 224, "nchw"),
-    ("video_4k_to_640_nchw", 1, 3, 2160, 3840, 640, 640, "nchw"),
-    ("photo_1920x1080_to_224_nchw", 1, 3, 1080, 1920, 224, 224, "nchw"),
-    ("mobile_2160x3840_to_640_nchw", 1, 3, 3840, 2160, 640, 640, "nchw"),
-]
-
-# A representative subset for fast smoke-testing of the harness itself.
-QUICK_CASES = [
-    ("imagenet_299_nchw", 1, 3, 320, 320, 299, 299, "nchw"),
-    ("imagenet_224_nhwc", 1, 3, 256, 256, 224, 224, "nhwc"),
-    ("yolo_640_nchw", 1, 3, 1280, 1280, 640, 640, "nchw"),
-    ("medium_nhwc", 1, 3, 720, 1280, 1080, 1920, "nhwc"),
-    ("video_1080p_to_224_nchw", 1, 3, 1080, 1920, 224, 224, "nchw"),
-    ("batch_1080_nchw", 4, 3, 1080, 1920, 720, 1280, "nchw"),
-]
+from bench_cases import (PROFILE_CASES, PROFILE_DOCS, QUICK_CASES,
+                         TEST_CASES)
 
 MODES = ["bilinear_u8", "bicubic_u8", "bilinear_f32", "bicubic_f32"]
+
 MODULE_OF_MODE = {
     "bilinear_u8": "_C_bilinear_u8",
     "bicubic_u8": "_C_bicubic_u8",
@@ -375,6 +314,11 @@ def main():
                              "subdirectory is created inside it")
     parser.add_argument("--quick", action="store_true",
                         help="Run only a small representative subset of cases")
+    parser.add_argument("--profile", action="append", metavar="NAME",
+                        choices=sorted(PROFILE_CASES),
+                        help="restrict the sweep to the cases of a named "
+                             "micro-arch profile (from bench_cases.py); "
+                             "repeatable, overrides --quick")
     parser.add_argument("--modes", nargs="+", default=MODES, choices=MODES,
                         help="Kernel modes to sweep (default: all four)")
     parser.add_argument("--threads", type=int,
@@ -403,11 +347,29 @@ def main():
     is_new_csv = not (results_file.exists() and results_file.stat().st_size > 0)
 
     multi_thread = args.threads > 1
-    cases = QUICK_CASES if args.quick else TEST_CASES
+    if args.profile:
+        # Profile entries are bench-string cases; TEST_CASES uses tuples.
+        def norm(case_str):
+            parts = case_str.split(",")
+            vals = [int(v) for v in parts[:6]]
+            return tuple(vals + [parts[6] if len(parts) == 7 else "nchw"])
+
+        wanted = {norm(c) for prof in args.profile
+                  for _lbl, c, _note in PROFILE_CASES[prof]}
+        cases = [tc for tc in TEST_CASES if tuple(tc[1:]) in wanted]
+        if not cases:
+            raise SystemExit("--profile matched no TEST_CASES geometries; "
+                             "add matching rows to tools/bench_cases.py "
+                             "or run the full matrix without --profile")
+    else:
+        cases = QUICK_CASES if args.quick else TEST_CASES
 
     print("=" * 64)
     print("AVX-512 Resize Optimization Search")
     print(f"  extension version : {avx.get_version()}")
+    if args.profile:
+        print(f"  profiles          : {', '.join(args.profile)} - "
+              f"{PROFILE_DOCS[args.profile[0]]}")
     print(f"  OMP threads       : {args.threads}")
     print(f"  modes             : {args.modes}")
     print(f"  iters / warmup    : {args.iters} / {args.warmup}")
