@@ -395,12 +395,18 @@ class AVX512ResizeExtension:
             return
         out_bytes = h_out * w_out * 3              # dominant C=3 case
         opt_flag = 3                               # V16 | H16 (bit-exact, fastest)
+        # min_parallel_bytes threshold scales with the OpenMP pool width: the
+        # wider the pool the higher the per-call fork/join overhead, so small
+        # maps must stay serial longer (sweep: mpb=0 wins 4T large/medium but
+        # hurts small 2T; 65536 wins 8T medium; 262144 wins batch 8T).
+        import os
+        threads = int(os.environ.get('OMP_NUM_THREADS', os.cpu_count() or 1))
         if batch > 1 or out_bytes >= 256 * 1024:
-            mpb = 0                               # parallelise whenever rows > 1
+            mpb = 0 if threads <= 2 else 65536     # large: parallelise early
         elif out_bytes >= 64 * 1024:
-            mpb = 16384                           # default threshold
+            mpb = 16384 if threads <= 4 else 65536
         else:
-            mpb = 65536                           # favour serial for small maps
+            mpb = 65536                            # favour serial for small maps
         _C_bilinear_u8.set_opt_flags(opt_flag)
         _C_bilinear_u8.set_min_parallel_bytes(mpb)
 
@@ -408,10 +414,14 @@ class AVX512ResizeExtension:
         if _C_bicubic_u8 is None:
             return
         max_dim = max(h_in, w_in)
+        import os
+        threads = int(os.environ.get('OMP_NUM_THREADS', os.cpu_count() or 1))
         if max_dim < 512:
             mwt = 32768                            # stay mostly serial
         elif max_dim <= 1280:
-            mwt = 65536                            # moderate parallelism
+            # 8T winner is mwpt=0 more often than not; 2-4T still prefer a
+            # threshold that keeps small outputs on one worker.
+            mwt = 0 if threads >= 8 else 65536
         else:
             mwt = 0                                # use all threads
         if batch > 1:

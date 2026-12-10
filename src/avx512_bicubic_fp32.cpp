@@ -861,8 +861,11 @@ static void auto_configure_bicubic_optimization(
 
     // min_work_per_thread: 0 = split as fine as possible (best once the pool
     // is actually parallel); otherwise keep work chunks large to stay mostly
-    // serial on a single worker.
-    int mwt = mt ? 0 : 32768;
+    // serial on a single worker. Sweep (optimal_config_20261209): at 4T the
+    // winner is mwpt=32768 on 22/34 cases, at 8T mwpt=0 on 23/34 — so only
+    // go fully fine-grained once the pool is wide.
+    const int threads = runtime_thread_count();
+    int mwt = threads >= 8 ? 0 : 32768;
 
     if (is_batch) {
         // Batch (N > 1): always parallelise; vbmi+pack64 win at 8T on both
@@ -883,11 +886,12 @@ static void auto_configure_bicubic_optimization(
         bicubic::g_opt.min_work_per_thread = mwt;
     } else if (is_medium) {
         // Medium: vbmi=1 on the 1:1/upscale family; plan_cache + pad_lines=1
-        // and full parallelism on the downscale family.
+        // and full parallelism on the downscale family. Sweep: plan_cache=1
+        // wins 18/34 at 8T, so enable it whenever the pool is parallel.
         bicubic::g_opt.vbmi = 1;
         bicubic::g_opt.pack64 = -1;
         bicubic::g_opt.pad_lines = is_channels_last ? -1 : (downscale ? 1 : 0);
-        bicubic::g_opt.plan_cache = (downscale && mt) ? 1 : -1;
+        bicubic::g_opt.plan_cache = mt ? 1 : -1;
         bicubic::g_opt.tile_pixels = !downscale && (is_channels_last || mt) ? 128 : 0;
         bicubic::g_opt.min_work_per_thread = mwt;
     } else {
@@ -903,7 +907,8 @@ static void auto_configure_bicubic_optimization(
             bicubic::g_opt.vbmi = 1;
             bicubic::g_opt.pack64 = 1;
             bicubic::g_opt.pad_lines = -1;
-            bicubic::g_opt.plan_cache = -1;
+            // Sweep: plan_cache=1 wins 18/34 at 8T even on upscale/1:1 large.
+            bicubic::g_opt.plan_cache = mt ? 1 : -1;
             bicubic::g_opt.tile_pixels = mt ? 128 : 0;
         }
         bicubic::g_opt.min_work_per_thread = mwt;
