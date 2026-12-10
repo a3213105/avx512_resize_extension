@@ -36,11 +36,8 @@ import os
 import csv
 import heapq
 import time
-import shutil
-import tempfile
 import argparse
 import itertools
-import threading
 import multiprocessing
 from datetime import datetime
 from pathlib import Path
@@ -66,15 +63,7 @@ def _load_heavy_imports():
     import avx512_resize_extension as _avx
     torch = _torch
     avx = _avx
-    # CPU feature probes via the extension's own build report: flags whose
-    # bool semantics are "!= 0" are equivalent for -1 and 1 at runtime, so
-    # the f32 sweep collapses them to {-1, 0} (avx512_bicubic_fp32.cpp lines
-    # 277/278/337 and 912/992: the value is only ever tested against 0).
-    global _F32_VBMI
-    _F32_VBMI = 'AVX512-VBMI paths: available' in avx.get_build_info()
 
-
-_F32_VBMI = False
 
 # Shared case definitions live in scripts/ next to bench_latency.py.
 sys.path.insert(0, str(parent_dir / "scripts"))
@@ -456,22 +445,38 @@ def run_case(case, args, multi_thread, writer, modes):
 def generate_summary(csv_path, summary_path):
     by_case_mode_opt = {}
     best_single = {}
+    skipped = {"fallback": 0, "wrong": 0, "malformed": 0}
     with open(csv_path, newline="") as f:
         for row in csv.DictReader(f):
             if row.get("test_case") in (None, "test_case"):
                 continue   # duplicated header row (parallel appends)
             src = row.get("source", "kernel")
-            if src in (TORCH_FALLBACK_SOURCE, "WRONG_OUTPUT"):
-                continue   # fallback rows and failed correctness are excluded
+            if src == TORCH_FALLBACK_SOURCE:
+                skipped["fallback"] += 1
+                continue   # kernel-unsupported row: excluded from ranking
+            if src == "WRONG_OUTPUT":
+                skipped["wrong"] += 1
+                continue   # failed correctness: excluded from ranking
+            # A killed instance leaves a truncated last line; skip anything
+            # that does not fully parse instead of crashing the aggregation.
+            try:
+                avg = float(row["avg_ms"])
+                sp = float(row["speedup_vs_torch"])
+            except (KeyError, TypeError, ValueError):
+                skipped["malformed"] += 1
+                continue
+            if not avg > 0:
+                skipped["malformed"] += 1
+                continue
             k = (row["test_case"], row["mode"], row["option_name"], row["threads"])
             by_case_mode_opt.setdefault(k, []).append(
-                (row["option_value"] or "default", float(row["avg_ms"]),
-                 float(row["speedup_vs_torch"])))
+                (row["option_value"] or "default", avg, sp))
             k2 = (row["test_case"], row["mode"], row["threads"])
-            v = float(row["avg_ms"])
-            if k2 not in best_single or v < best_single[k2][0]:
-                best_single[k2] = (v, row["option_name"], row["option_value"],
-                                   float(row["speedup_vs_torch"]))
+            if k2 not in best_single or avg < best_single[k2][0]:
+                best_single[k2] = (avg, row["option_name"],
+                                   row["option_value"], sp)
+    if sum(skipped.values()):
+        print(f"(summary skipped rows: {skipped})")
 
     lines = []
     lines.append("=" * 64)
@@ -484,7 +489,12 @@ def generate_summary(csv_path, summary_path):
     for (case_name, mode, opt_name, threads), rows in sorted(by_case_mode_opt.items()):
         best = min(rows, key=lambda r: r[1])
         ref_label = "torch-u8" if mode.endswith("_u8") else "torch-f32"
-        tag = best[0] if opt_name == "default" else f"{opt_name}={best[0]}"
+        if best[0] == "default":
+            tag = "default"
+        elif "=" in str(best[0]):
+            tag = str(best[0])      # combo rows already carry name=value
+        else:
+            tag = f"{opt_name}={best[0]}"
         lines.append(f"  {case_name:28s} [{mode}] {threads}T  {tag:30s} "
                      f"avg {best[1]:.4f}ms  {best[2]:.2f}x {ref_label}")
     lines.append("")
@@ -564,7 +574,9 @@ def main():
     _load_heavy_imports()
 
     # Sweep-parameter sanity (P2): catch degenerate configs before a
-    # multi-hour run wastes the machine.
+    # multi-hour run wastes the machine. Applies to real runs AND
+    # --list-shard-count (the wrapper may sanity-probe with these too),
+    # but NOT to --summarize-only (handled above).
     positive = {"--iters": args.iters, "--threads": args.threads}
     for flag, v in positive.items():
         if v < 1:
@@ -592,12 +604,8 @@ def main():
 
     results_dir = Path(args.results_dir)
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-    if args.csv_out:
-        # Parallel workers append into the parent-supplied CSV; avoid
-        # nesting extra timestamped dirs inside the parent run directory.
-        results_dir = results_dir
-    else:
-        results_dir = results_dir / f"optimal_config_{run_id}"
+    if not args.csv_out:
+        results_dir = results_dir / f"optimal_config_{run_id}"   # own run dir
     results_dir.mkdir(parents=True, exist_ok=True)
     results_file = Path(args.csv_out) if args.csv_out \
         else results_dir / f"optimal_{run_id}.csv"
@@ -627,6 +635,8 @@ def main():
         cases = QUICK_CASES if args.quick else TEST_CASES
 
     if args.list_shard_count:
+        # Needs neither torch nor the extension (combo counts are static
+        # lists): stays cheap so the wrapper's per-wave query is instant.
         print(len(cases) * len(args.modes))
         return
 
@@ -639,19 +649,24 @@ def main():
     multi_thread = args.threads > 1
 
     def sweep_len(mode):
+        # Must match run_case: at 1T, MT-only knobs are pinned to defaults
+        # AND the resulting rows are deduped, so the true combo count is
+        # the deduped pinned-set size (bicubic_u8: 48 -> 22, not 18).
         s = {
             "bilinear_u8": bilinear_u8_sweep(multi_thread),
             "bicubic_u8": bicubic_u8_sweep(multi_thread),
             "bilinear_f32": bilinear_f32_sweep(multi_thread),
             "bicubic_f32": bicubic_f32_sweep(multi_thread),
         }[mode]
-        # MT-only knobs are skipped in 1-thread runs; discount them.
         if multi_thread:
             return len(s) - 1
-        return sum(1 for entry in s[1:]
-                   if not any(n in MT_ONLY
-                              for n, _ in (entry if isinstance(entry, list)
-                                           else ())))
+        seen = set()
+        for e in s[1:]:
+            pinned = tuple(sorted(
+                (n, MT_ONLY_DEFAULTS.get((mode, n), v)) if n in MT_ONLY
+                else (n, v) for n, v in e))
+            seen.add(pinned)
+        return len(seen)
 
     units = [(case, mode) for case in cases for mode in args.modes]
     units.sort(key=lambda cm: sweep_len(cm[1]), reverse=True)

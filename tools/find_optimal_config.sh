@@ -206,6 +206,9 @@ run_group() {
     local t="$1" gcpus="$2" sidx="$3" scount="$4"
     local tag="t${t}_g${sidx}"
     local worker_csv="$LOG_DIR/${tag}.csv"   # private: no cross-worker appends
+    # A stale worker CSV from a previous killed attempt would be appended to
+    # by this worker (python opens 'a') and duplicated at merge time.
+    rm -f "$worker_csv"
     local pin=()
     if $PIN_WITH_NUMACTL; then
         pin=(numactl --cpunodebind="$NUMA_NODES" --membind="$NUMA_NODES")
@@ -264,10 +267,17 @@ for t in $THREADS; do
     done
     [[ "$fail" -gt 0 ]] && die "$fail instance(s) failed for threads=$t (see $LOG_DIR)"
 
-    # Merge the wave's private worker CSVs into the run CSV (single writer,
-    # sequentially — cannot interleave). Header arrives from the first file.
+    # Merge into the run CSV (single sequential writer). The existing CSV
+    # (previous waves) MUST be carried over: replacing it with only this
+    # wave's rows would silently drop every earlier thread count (P0).
     local merge_fail=0
     : > "$CSV_OUT.tmp"
+    if [[ -s "$CSV_OUT" ]]; then
+        cat "$CSV_OUT" >> "$CSV_OUT.tmp"   # keep previous waves (incl. header)
+    else
+        printf '%s\n' "test_case,mode,layout,option_name,option_value,threads,avg_ms,p95_ms,torch_ref_ms,speedup_vs_torch,source" \
+            > "$CSV_OUT.tmp"
+    fi
     for (( g=0; g<n_groups; g++ )); do
         wc="$LOG_DIR/t${t}_g${g}.csv"
         if [[ ! -s "$wc" ]]; then
