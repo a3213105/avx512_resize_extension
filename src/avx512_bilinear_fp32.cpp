@@ -51,6 +51,10 @@ enum OptFlags : int {
 };
 std::atomic<int> g_opt_flags{OPT_ALL};
 
+// Plan item: Horizontal/Vertical fusion for low row-reuse geometry.
+// -1 auto (decide from the plan's shared-row fraction), 0 never, 1 always.
+std::atomic<int> g_fusion_opt{-1};
+
 // Per-call auto-configure master switch (rules in avx512_auto_config.h).
 // Any explicit set_opt_flags call (e.g. from the tuning harness) disables it
 // so pinned values are kept.
@@ -398,6 +402,8 @@ struct ResizePlan {
     std::vector<int64_t> bottom_off;
     std::vector<float> weight_top;
     std::vector<float> weight_bottom;
+    float v_shared = 0.0f;   // fraction of vertical tap rows shared between
+                             // consecutive output rows (high = row cache wins)
 };
 
 // Floats between the two cached rows. Covers `cols` (whole blocks written by
@@ -474,6 +480,19 @@ ResizePlan build_resize_plan(
         plan.weight_top[y] = 1.0f - bottom_weight;
         plan.weight_bottom[y] = bottom_weight;
     }
+    // Row-reuse statistics: consecutive output rows y, y+1 share a tap row when
+    // top_off[y+1] == bottom_off[y] (bottom_off = top_off + 1 row). Scalar scan,
+    // height_out entries.
+    {
+        int64_t distinct = 0, prev_top = -1, prev_bottom = -1;
+        for (int64_t y = 0; y < height_out; ++y) {
+            const int64_t top = plan.top_off[y], bottom = plan.bottom_off[y];
+            distinct += top != prev_top && top != prev_bottom ? 1 : 0;
+            distinct += bottom != prev_top && bottom != prev_bottom ? 1 : 0;
+            prev_top = top; prev_bottom = bottom;
+        }
+        plan.v_shared = 1.0f - static_cast<float>(distinct) / (2.0f * static_cast<float>(height_out));
+    }
     return plan;
 }
 
@@ -497,6 +516,49 @@ std::shared_ptr<const ResizePlan> get_resize_plan(
     return lru[0];
 }
 
+// Plan item: Horizontal/Vertical fusion. One output row, both tap rows, in
+// registers: for each 16-float block the two horizontal lerps and the vertical
+// lerp run back-to-back and only the result is stored — the intermediate row
+// never reaches the cache.
+// Bit-exact: exactly the same mul/add sequence as (horizontal into cache) +
+// (vertical), in the same order per element.
+template <int C>
+AVX512_TARGET static void fused_rows_impl(const float* s0, const float* s1, float* dst,
+    int64_t n, const BilinearXLookup& lk, float wt, float wb) {
+    constexpr int block = 16*C;
+    const __m512 one = _mm512_set1_ps(1.f);
+    const __m512 wvt = _mm512_set1_ps(wt), wvb = _mm512_set1_ps(wb);
+    for (int64_t base=0; base<n; base+=block) {
+        for (int j=0;j<C;++j) {
+            const int64_t i=base+j*16;
+            if(i>=n) break;
+            const int count=static_cast<int>(std::min<int64_t>(16,n-i));
+            const __mmask16 m=static_cast<__mmask16>((1u<<count)-1u);
+            const __m512i li=_mm512_load_si512(lk.left_dword.data()+i);
+            const __m512i ri=_mm512_load_si512(lk.right_dword.data()+i);
+            const __m512 wr=_mm512_load_ps(lk.weight_right.data()+i);
+            const __m512 wl=_mm512_sub_ps(one,wr);
+            const __m512 l0=_mm512_mask_i32gather_ps(_mm512_setzero_ps(),m,li,s0,4);
+            const __m512 r0=_mm512_mask_i32gather_ps(_mm512_setzero_ps(),m,ri,s0,4);
+            const __m512 t=_mm512_add_ps(_mm512_mul_ps(l0,wl),_mm512_mul_ps(r0,wr));
+            const __m512 l1=_mm512_mask_i32gather_ps(_mm512_setzero_ps(),m,li,s1,4);
+            const __m512 r1=_mm512_mask_i32gather_ps(_mm512_setzero_ps(),m,ri,s1,4);
+            const __m512 b=_mm512_add_ps(_mm512_mul_ps(l1,wl),_mm512_mul_ps(r1,wr));
+            _mm512_mask_storeu_ps(dst+i,m,_mm512_add_ps(_mm512_mul_ps(t,wvt),_mm512_mul_ps(b,wvb)));
+        }
+    }
+}
+
+AVX512_TARGET static void fused_rows(const float* s0, const float* s1, float* dst,
+    int64_t n, const BilinearXLookup& lk, int channels, float wt, float wb) {
+    switch(channels) {
+        case 4: fused_rows_impl<4>(s0,s1,dst,n,lk,wt,wb);return;
+        case 3: fused_rows_impl<3>(s0,s1,dst,n,lk,wt,wb);return;
+        case 2: fused_rows_impl<2>(s0,s1,dst,n,lk,wt,wb);return;
+        default: fused_rows_impl<1>(s0,s1,dst,n,lk,wt,wb);return;
+    }
+}
+
 template <bool Spread, bool Pack64>
 void bilinear_resize_kernel_impl(
     const ResizePlan& plan, const float* input, float* output, int64_t batches, bool channels_last) {
@@ -506,12 +568,32 @@ void bilinear_resize_kernel_impl(
     const int64_t row_count = stream_count * height_out;
     const int64_t row_stride = plan.row_stride;
 
+    // Fusion decision: the plan's shared-row fraction; low reuse = the ring
+    // cache rarely hits and the intermediate round-trip is pure overhead.
+    // Threshold tuned by measurement: fuse when < 10% of tap rows are shared.
+    const int fusion_opt = g_fusion_opt.load(std::memory_order_relaxed);
+    const bool fuse = row_count > 8 &&
+        (fusion_opt > 0 || (fusion_opt == -1 && plan.v_shared < 0.10f));
+
     #pragma omp parallel if (row_count > 8)
     {
         const int thread_id = omp_get_thread_num();
         const int thread_count = omp_get_num_threads();
         const int64_t begin = row_count * thread_id / thread_count;
         const int64_t end = row_count * (thread_id + 1) / thread_count;
+
+        if (fuse) {
+            for (int64_t row = begin; row < end; ++row) {
+                const int64_t stream = row / height_out;
+                const int64_t y = row - stream * height_out;
+                const int64_t in0 = stream * plan.plane_in_bytes + plan.top_off[y];
+                const int64_t in1 = stream * plan.plane_in_bytes + plan.bottom_off[y];
+                const int64_t out = stream * plan.plane_out_work + y * row_work;
+                fused_rows(input + in0, input + in1, output + out, row_work,
+                           plan.x_lookup, channels_last ? static_cast<int>(plan.channels) : 1,
+                           plan.weight_top[y], plan.weight_bottom[y]);
+            }
+        } else {
         static thread_local ThreadRowCache row_cache;
         const int64_t needed_floats = row_stride * 2;
         if (row_cache.floats < needed_floats) {
@@ -548,6 +630,7 @@ void bilinear_resize_kernel_impl(
                 slot_top == 0 ? cache0 : cache1, slot_bottom == 0 ? cache0 : cache1,
                 output + out, row_work, plan.weight_top[y], plan.weight_bottom[y]);
         }
+        }   // fused vs row-cache branch
     }
 }
 
@@ -682,6 +765,10 @@ void set_opt_flags(int flags) {
 }
 int get_opt_flags() { return g_opt_flags.load(std::memory_order_relaxed); }
 
+// -1 auto, 0 never, 1 always (plan item: Horizontal/Vertical Fusion)
+void set_fusion(int mode) { g_fusion_opt.store(mode, std::memory_order_relaxed); }
+int get_fusion() { return g_fusion_opt.load(std::memory_order_relaxed); }
+
 std::string get_version() { return "0.6.0-fp32-nhwc"; }
 
 std::string get_build_info() {
@@ -713,6 +800,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Enable/disable the per-call auto-configure (sweeps disable it)",
           py::arg("enabled"));
     m.def("get_opt_flags", &get_opt_flags, "Current optimization flags");
+    m.def("set_fusion", &set_fusion, "-1 auto, 0 never, 1 always: H/V row fusion",
+          py::arg("mode"));
+    m.def("get_fusion", &get_fusion, "Current fusion mode");
     m.def("has_avx512bw", &check_avx512bw, "Check if AVX-512BW is available at runtime");
     m.def("get_version", &get_version, "Get extension version");
     m.def("get_build_info", &get_build_info, "Get build information");

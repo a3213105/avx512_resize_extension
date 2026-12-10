@@ -95,6 +95,8 @@ struct Options {
     int permute = -1;                 // 1 byte/elem rows: vpermt2b instead of gather (needs VBMI)
     int permute_split = -1;           // allow the 8+8 split permute for strong downscale
     int two_phase = -1;               // -1 auto, 0 never, 1 always (when >1 thread and both passes)
+    int compact_two_phase = -1;       // 0: two-phase tmp has all height_in rows (legacy layout),
+                                      // -1/1: only the rows_needed rows per plane (compact layout)
     int plan_cache = -1;              // reuse tables across calls
     int min_work_per_thread = 32768;  // output bytes per thread; 0 = all threads
 };
@@ -231,6 +233,7 @@ struct Plan {
     std::vector<std::array<int64_t, 4>> v_rows;  // clamped source rows (weight 0 beyond xsize)
     std::vector<int32_t> v_w01, v_w23;
     std::vector<int64_t> rows_needed;  // sorted distinct source rows used by the vertical pass
+    std::vector<int32_t> compact_of;   // [height_in] source row -> compact two-phase slot (-1 unused)
 
     int64_t ring_stride = 0;  // bytes per horizontally resampled row (>= 64B slack)
 };
@@ -730,6 +733,7 @@ static std::shared_ptr<const Plan> build_plan(
         p.v_rows.resize(height_out);
         p.v_w01.resize(height_out);
         p.v_w23.resize(height_out);
+        p.compact_of.assign(static_cast<size_t>(height_in), -1);
         std::vector<uint8_t> used(height_in, 0);
         for (int64_t y = 0; y < height_out; ++y) {
             for (int j = 0; j < 4; ++j) {
@@ -740,7 +744,10 @@ static std::shared_ptr<const Plan> build_plan(
             p.v_w23[y] = pair16(ay.w[y][2], ay.w[y][3]);
         }
         for (int64_t r = 0; r < height_in; ++r) {
-            if (used[r]) p.rows_needed.push_back(r);
+            if (used[r]) {
+                p.compact_of[r] = static_cast<int32_t>(p.rows_needed.size());
+                p.rows_needed.push_back(r);
+            }
         }
     }
     const int64_t hbytes = p.hpath == HPath::None ? p.out_row : p.padded_px * p.ce;
@@ -866,8 +873,12 @@ void bicubic_resize_u8(
 
     if (two_phase) {
         static thread_local AlignedBuffer shared;  // owned by the calling thread
-        uint8_t* tmp = shared.get(static_cast<size_t>(planes * height_in * rs));
+        const bool compact = opt_snapshot().compact_two_phase != 0;
         const int64_t per_plane = static_cast<int64_t>(p.rows_needed.size());
+        // Compact layout: one tmp row per rows_needed entry; legacy layout: one
+        // row per input row (indexed by plane * height_in + source row).
+        const int64_t tmp_rows = compact ? planes * per_plane : planes * height_in;
+        uint8_t* tmp = shared.get(static_cast<size_t>(tmp_rows * rs));
         const int64_t items = planes * per_plane;
         #pragma omp parallel num_threads(threads)
         {
@@ -878,15 +889,22 @@ void bicubic_resize_u8(
 #endif
             static thread_local ThreadScratch ts;
             for (int64_t i = items * tid / tc; i < items * (tid + 1) / tc; ++i) {
-                const int64_t key = (i / per_plane) * height_in + p.rows_needed[i % per_plane];
-                p.horizontal(safe_row(input, key, p, total_in, ts), p, tmp + key * rs);
+                const int64_t src_row = p.rows_needed[i % per_plane];
+                const int64_t key = (i / per_plane) * height_in + src_row;
+                uint8_t* dst = compact ? tmp + i * rs : tmp + key * rs;
+                p.horizontal(safe_row(input, key, p, total_in, ts), p, dst);
             }
             #pragma omp barrier
             for (int64_t row = rows * tid / tc; row < rows * (tid + 1) / tc; ++row) {
                 const int64_t y = row % height_out;
-                const uint8_t* base = tmp + (row / height_out) * height_in * rs;
+                const uint8_t* base = compact ? tmp + (row / height_out) * per_plane * rs
+                                              : tmp + (row / height_out) * height_in * rs;
                 const auto& vr = p.v_rows[y];
-                p.vertical(base + vr[0] * rs, base + vr[1] * rs, base + vr[2] * rs, base + vr[3] * rs,
+                const int64_t o0 = compact ? static_cast<int64_t>(p.compact_of[vr[0]]) * rs : vr[0] * rs;
+                const int64_t o1 = compact ? static_cast<int64_t>(p.compact_of[vr[1]]) * rs : vr[1] * rs;
+                const int64_t o2 = compact ? static_cast<int64_t>(p.compact_of[vr[2]]) * rs : vr[2] * rs;
+                const int64_t o3 = compact ? static_cast<int64_t>(p.compact_of[vr[3]]) * rs : vr[3] * rs;
+                p.vertical(base + o0, base + o1, base + o2, base + o3,
                            p.v_w01[y], p.v_w23[y], p.vprec, output + row * p.out_row, p.out_row);
             }
         }
@@ -957,6 +975,7 @@ bool set_option(const std::string& name, int value) {
     else if (name == "permute") o.permute = value;
     else if (name == "permute_split") o.permute_split = value;
     else if (name == "two_phase") o.two_phase = value;
+    else if (name == "compact_two_phase") o.compact_two_phase = value;
     else if (name == "plan_cache") o.plan_cache = value;
     else if (name == "min_work_per_thread") o.min_work_per_thread = value;
     else return false;
@@ -1045,7 +1064,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "AVX-512 uint8 bicubic resize (antialias=False), bit-exact with torch",
           py::arg("input"), py::arg("output_size"), py::arg("align_corners"));
     m.def("set_option", &bicubic_u8::set_option,
-          "vbmi | vnni | window | permute | permute_split | two_phase | plan_cache | min_work_per_thread | auto_config",
+          "vbmi | vnni | window | permute | permute_split | two_phase | compact_two_phase | plan_cache | min_work_per_thread | auto_config",
           py::arg("name"), py::arg("value"));
     m.def("set_auto_config", &bicubic_u8::set_auto_config_enabled,
           "Enable/disable the per-call auto-configure (sweeps disable it)",

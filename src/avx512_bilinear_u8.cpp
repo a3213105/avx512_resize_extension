@@ -80,6 +80,13 @@ enum OptFlags : int {
 };
 std::atomic<int> g_opt_flags{OPT_ALL};
 
+// Plan item: Adaptive Split Window. Allow the 16-bit horizontal table to pick
+// a 8-element quarter granularity: a block in the plain SPLIT wall (both
+// 16-element halves span > 128 B, ": GATHER) can still fit four ~8-element
+// quarters in <= 64 B windows each. 1 = on, 0 = off (default: measured
+// neutral-to-negative on GNR, so OFF like P0-2's c3_split; kept for A/B).
+std::atomic<int> g_adaptive_split{0};
+
 // Per-call auto-configure master switch (rules in avx512_auto_config.h).
 // Any explicit set_min_parallel_bytes / set_opt_flags call (e.g. from the
 // tuning harness) disables it so pinned values are kept.
@@ -260,7 +267,8 @@ HTable build_h_table(const AxisWeights& ax, int64_t width_in, int64_t width_out,
 // ---------------------------------------------------------------------------
 // Horizontal table, 16-bit form: 32 output elements per block
 // ---------------------------------------------------------------------------
-enum H16Mode : uint8_t { H16_W64 = 0, H16_W128 = 1, H16_SPLIT = 2, H16_GATHER = 3 };
+enum H16Mode : uint8_t { H16_W64 = 0, H16_W128 = 1, H16_SPLIT = 2, H16_GATHER = 3,
+                         H16_QUARTER = 4 };
 
 // idx : W64/W128 -> byte 2k = window index of x[l], byte 2k+1 = of x[r]
 //       SPLIT    -> idx[0..63] for elements 0..15 (window 0, bytes 0..31 used)
@@ -277,10 +285,11 @@ struct alignas(64) H16Block {
 static_assert(sizeof(H16Block) == 192, "H16Block must be three cache lines");
 
 struct H16Meta {
-    int32_t window[2] = {0, 0};  // first source byte of window 0 / 1
+    int32_t window[4] = {0, 0, 0, 0};  // first source byte: W64/W128 [0]; SPLIT [0..1];
+                                       // QUARTER [0..3] per 8-element quarter
     uint32_t step = 0;           // GATHER, C == 4: bit k set when x[r] = x[l + 4]
     uint8_t mode = H16_GATHER;
-    uint8_t two[2] = {0, 0};     // window needs a second 64-byte load
+    uint8_t two[4] = {0, 0, 0, 0};  // window needs a second 64-byte load
     uint8_t pad = 0;
 };
 
@@ -293,7 +302,7 @@ struct H16Table {
     int channels = 1;
     AlignedVec<H16Block> block;
     std::vector<H16Meta> meta;
-    int64_t count_w64 = 0, count_w128 = 0, count_split = 0, count_gather = 0;
+    int64_t count_w64 = 0, count_w128 = 0, count_split = 0, count_gather = 0, count_quarter = 0;
 };
 
 H16Table build_h16_table(const AxisWeights& ax, int64_t width_in, int64_t width_out, int C) {
@@ -337,11 +346,37 @@ H16Table build_h16_table(const AxisWeights& ax, int64_t width_in, int64_t width_
         if (span <= 64) m.mode = H16_W64;
         else if (span <= 128) m.mode = H16_W128;
         else if (hspan0 <= 128 && hspan1 <= 128) m.mode = H16_SPLIT;
-        else m.mode = H16_GATHER;
+        else if (g_adaptive_split.load(std::memory_order_relaxed) != 0) {
+            // Adaptive split window: four ~8-element quarters, each spanning
+            // <= 64 source bytes (one masked load + in-lane vpermb each).
+            bool quarter_ok = true;
+            int64_t qstart[4];
+            for (int q = 0; q < 4 && quarter_ok; ++q) {
+                const int64_t s = span_of(8 * q, 8, qstart[q]);
+                quarter_ok = s <= 128;   // up to two 64-byte loads per quarter
+            }
+            if (quarter_ok) {
+                m.mode = H16_QUARTER;
+                for (int q = 0; q < 4; ++q) {
+                    m.window[q] = static_cast<int32_t>(qstart[q]);
+                    // R[e] is nondecreasing within the quarter, so the last
+                    // element's right index gives the window end.
+                    m.two[q] = R[8 * q + 7] - qstart[q] + 1 > 64;
+                    for (int k = 0; k < 8; ++k) {
+                        const int e = 8 * q + k;
+                        // quarter q's index pairs live at byte offset 16*q so
+                        // the vpermt2b index lands on the right output bytes
+                        blk.idx[16 * q + 2 * k] = static_cast<uint8_t>(L[e] - qstart[q]);
+                        blk.idx[16 * q + 2 * k + 1] = static_cast<uint8_t>(R[e] - qstart[q]);
+                    }
+                }
+            } else m.mode = H16_GATHER;
+        } else m.mode = H16_GATHER;
         switch (m.mode) {
             case H16_W64: ++t.count_w64; break;
             case H16_W128: ++t.count_w128; break;
             case H16_SPLIT: ++t.count_split; break;
+            case H16_QUARTER: ++t.count_quarter; break;
             default: ++t.count_gather; break;
         }
         if (m.mode == H16_SPLIT) {
@@ -349,7 +384,7 @@ H16Table build_h16_table(const AxisWeights& ax, int64_t width_in, int64_t width_
             m.window[1] = static_cast<int32_t>(hs[1]);
             m.two[0] = hspan0 > 64;
             m.two[1] = hspan1 > 64;
-        } else {
+        } else if (m.mode != H16_QUARTER) {  // GATHER + W64/W128; QUARTER windows are set above
             m.window[0] = static_cast<int32_t>(start);
             m.two[0] = span > 64;
         }
@@ -362,7 +397,9 @@ H16Table build_h16_table(const AxisWeights& ax, int64_t width_in, int64_t width_
                 const int h = k / 16;
                 blk.idx[h * 64 + 2 * k] = static_cast<uint8_t>(L[k] - hs[h]);
                 blk.idx[h * 64 + 2 * k + 1] = static_cast<uint8_t>(R[k] - hs[h]);
-            } else {
+            } else if (m.mode == H16_GATHER) {
+                // GATHER only: off is a union with idx, so QUARTER blocks must
+                // not write it (idx holds the four 32-byte index chunks).
                 blk.off[k] = static_cast<int32_t>(L[k]);
                 if (R[k] != L[k]) m.step |= 1u << k;
                 // C <= 3: x[r] is byte C of the dword at L (at the clamped edge
@@ -483,6 +520,21 @@ AVX512_VBMI_TARGET static inline __m512i h16_words(
         const __m512i idx = _mm512_load_si512(blk.idx);
         return m.mode == H16_W64 ? _mm512_permutexvar_epi8(idx, w0)
                                  : _mm512_permutex2var_epi8(w0, idx, w1);
+    }
+    if (m.mode == H16_QUARTER) {
+        // one index register: quarter q's 16 index pairs at byte 16*q, so each
+        // vpermt2b pass (masked to bytes 16*q..16*q+15) writes its results in
+        // the correct output position directly
+        const __m512i idx = _mm512_load_si512(blk.idx);
+        __m512i acc = _mm512_setzero_si512();
+        for (int q = 0; q < 4; ++q) {
+            const __mmask64 kq = __mmask64{0xFFFF} << (16 * q);
+            __m512i w0, w1;
+            h16_load_window(row, t.row_bytes, m.window[q], m.two[q] != 0, w0, w1);
+            acc = _mm512_or_si512(acc,
+                _mm512_maskz_permutex2var_epi8(kq, w0, idx, w1));
+        }
+        return acc;
     }
     if (m.mode == H16_SPLIT) {
         constexpr __mmask64 kLow = 0x00000000FFFFFFFFULL;    // words 0..15
@@ -633,11 +685,12 @@ struct PlanKey {
     int64_t c = 0, h_in = 0, w_in = 0, h_out = 0, w_out = 0;
     uint64_t scale_h_bits = 0, scale_w_bits = 0;
     uint8_t channels_last = 0, align_corners = 0;
+    uint8_t adaptive = 0;   // g_adaptive_split snapshot (affects the h16 table)
     bool operator==(const PlanKey& o) const {
         return c == o.c && h_in == o.h_in && w_in == o.w_in && h_out == o.h_out &&
                w_out == o.w_out && scale_h_bits == o.scale_h_bits &&
                scale_w_bits == o.scale_w_bits && channels_last == o.channels_last &&
-               align_corners == o.align_corners;
+               align_corners == o.align_corners && adaptive == o.adaptive;
     }
 };
 
@@ -849,7 +902,9 @@ torch::Tensor resize_u8(
     const double sw = avx512_resize::compute_scale(W_in, W_out, align_corners, scales_w);
     const PlanKey key{C, H_in, W_in, H_out, W_out,
                       avx512_resize::double_to_bits(sh), avx512_resize::double_to_bits(sw),
-                      static_cast<uint8_t>(channels_last), static_cast<uint8_t>(align_corners)};
+                      static_cast<uint8_t>(channels_last), static_cast<uint8_t>(align_corners),
+                      static_cast<uint8_t>(std::max(0,
+                          g_adaptive_split.load(std::memory_order_relaxed)))};
     const auto cfg = avx512_resize::auto_configure_bilinear_u8(
         N, H_in, W_in, H_out, W_out, channels_last);
     if (u8bilinear::is_auto_config_enabled()) {
@@ -870,7 +925,9 @@ pybind11::dict plan_info(
     const double sw = avx512_resize::compute_scale(W_in, W_out, align_corners);
     const PlanKey key{C, H_in, W_in, H_out, W_out,
                       avx512_resize::double_to_bits(sh), avx512_resize::double_to_bits(sw),
-                      static_cast<uint8_t>(channels_last), static_cast<uint8_t>(align_corners)};
+                      static_cast<uint8_t>(channels_last), static_cast<uint8_t>(align_corners),
+                      static_cast<uint8_t>(std::max(0,
+                          g_adaptive_split.load(std::memory_order_relaxed)))};
     const Plan p = build_plan(key, sh, sw);
     pybind11::dict d;
     d["need_h"] = p.need_h;
@@ -884,6 +941,7 @@ pybind11::dict plan_info(
     d["h16_w64"] = p.h16.count_w64;
     d["h16_w128"] = p.h16.count_w128;
     d["h16_split"] = p.h16.count_split;
+    d["h16_quarter"] = p.h16.count_quarter;
     d["h16_gather"] = p.h16.count_gather;
     d["v16_rows"] = p.v16_rows;
     d["v_rows"] = p.need_v ? p.h_out : 0;
@@ -899,6 +957,13 @@ void set_opt_flags(int flags) {
     u8bilinear::g_opt_flags.store(flags & u8bilinear::OPT_ALL);
 }
 int get_opt_flags() { return u8bilinear::g_opt_flags.load(); }
+
+void set_adaptive_split(int mode) {
+    u8bilinear::g_auto_config_enabled.store(false, std::memory_order_relaxed);
+    u8bilinear::g_adaptive_split.store(mode);
+}
+int get_adaptive_split() { return u8bilinear::g_adaptive_split.load(); }
+
 
 }  // namespace
 
@@ -919,6 +984,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "A/B switches (global): bit0 = 16-bit vertical, bit1 = 16-bit horizontal (default 3)",
           pybind11::arg("flags"));
     m.def("get_opt_flags", &get_opt_flags, "Current optimization flags");
+    m.def("set_adaptive_split", &set_adaptive_split,
+          "1 on, 0 off (default 0): 8-element quarter windows in the 16-bit horizontal table",
+          pybind11::arg("mode"));
+    m.def("get_adaptive_split", &get_adaptive_split, "Current adaptive split mode");
     m.def("set_auto_config", &u8bilinear::set_auto_config_enabled,
           "Enable/disable the per-call auto-configure (sweeps disable it)",
           pybind11::arg("enabled"));

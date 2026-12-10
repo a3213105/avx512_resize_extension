@@ -62,6 +62,10 @@
 
 namespace bicubic {
 
+// C=3 split window: max continuous span (floats) for one 8-lane half. 32 = up
+// to 2 window loads per half; 16 = exactly 1. Tuned by measurement.
+static constexpr int64_t C3_HALF_SPAN = 32;
+
 // ---------------------------------------------------------------------------
 // Options (ablation). -1 / >0 = on, 0 = off.
 // ---------------------------------------------------------------------------
@@ -73,6 +77,12 @@ struct Options {
     int tile_pixels = 0;    // column tile width in pixels (multiple of 64); 0 = full row
     int min_work_per_thread = 32768;  // output bytes; 0 = always use all threads
     int nhwc_fast = -1;     // FP32 NHWC C=2/3/4 fast horizontal paths
+    // Measured on the dev host (GNR XEON, 2026-12-10): replacing mode-0 gathers
+    // with half-window permutex2var loads is latency-neutral end-to-end (0.99x
+    // - 1.01x, H-only pass isolated), so the split path ships OFF by default
+    // and stays available for ablation via set_option("c3_split", 1).
+    int c3_split = 0;       // C=3: split mode-0 chunks into two 8-lane halves, each
+                            // with its own window (span <= 32) instead of 4 gathers
     int dmr_apx = 0;
     int dmr_prefetchrst2 = 0;
     int dmr_movrs = 0;
@@ -218,7 +228,7 @@ using avx512_resize::AlignedVec;
 enum class HPath { SingleChannel, Rgb, RgbVbmi, Rgba, TwoChannelVbmi, PerTap };
 
 struct Plan {
-    std::array<int64_t, 11> key{};
+    std::array<int64_t, 12> key{};
     HPath path = HPath::PerTap;
     int64_t ce = 1;              // channels per pixel in a row (NHWC: C, NCHW: 1)
     int64_t width_in = 0, width_out = 0;
@@ -245,10 +255,16 @@ struct Plan {
     std::vector<int32_t> c3_start;       // [chunks]
     std::vector<uint16_t> c3_mask0, c3_mask1, c3_mask2;
     std::vector<uint8_t> c3_mode;        // 0 gather, 1/2/3 = number of 16-float windows
+    // C=3 split window: per chunk, two 8-lane halves, each span <= 32 floats.
+    std::vector<uint8_t> c3_split;       // [chunks] 1 = use the split-window branch
+    AlignedVec<int32_t> c3_idx8;         // [chunks][2][4][8] tap index relative to half start
+    std::vector<int32_t> c3s_start;      // [chunks][2] half window start (floats)
+    std::vector<uint16_t> c3s_mask0;     // [chunks][2] masked window load masks
+    std::vector<uint16_t> c3s_mask1;
 };
 
 static std::shared_ptr<const Plan> build_plan(
-    const std::array<int64_t, 11>& key, const Options& opt, int64_t channels, bool channels_last,
+    const std::array<int64_t, 12>& key, const Options& opt, int64_t channels, bool channels_last,
     int64_t height_in, int64_t width_in, int64_t height_out, int64_t width_out,
     bool align_corners) {
     auto plan = std::make_shared<Plan>();
@@ -401,6 +417,48 @@ static std::shared_ptr<const Plan> build_plan(
             // Every chunk needs the gather fallback (heavy downscale): use the
             // generic kernel directly, it has no per-chunk mode dispatch.
             if (std::count(p.c3_mode.begin(), p.c3_mode.end(), uint8_t{0}) == chunks) p.fast = 0;
+            // Split window (plan item: C=3 Split Window): for chunks still in
+            // mode 0, check each 8-lane half separately. If BOTH halves span
+            // <= 32 floats (<= 2 continuous 16-float window loads each), window
+            // + permutex2var replaces the 4 gathers per tap. Bit-exact: same
+            // taps in the same order, only the load method differs.
+            if (opt.c3_split != 0) {
+                auto m16s = [](int64_t a) -> uint16_t {
+                    return a >= 16 ? 0xFFFFu : (a <= 0 ? 0u : static_cast<uint16_t>((1u << a) - 1u)); };
+                p.c3_split.assign(static_cast<size_t>(chunks), 0);
+                p.c3s_start.assign(static_cast<size_t>(chunks) * 2, 0);
+                p.c3s_mask0.assign(static_cast<size_t>(chunks) * 2, 0);
+                p.c3s_mask1.assign(static_cast<size_t>(chunks) * 2, 0);
+                p.c3_idx8.assign(static_cast<size_t>(chunks) * 64, 0);
+                for (int64_t g = 0; g < chunks; ++g) {
+                    if (p.c3_mode[g] != 0) continue;
+                    int64_t lo[2] = {INT64_MAX, INT64_MAX}, hi[2] = {-1, -1};
+                    for (int h = 0; h < 2; ++h)
+                        for (int tap = 0; tap < 4; ++tap)
+                            for (int lane = 0; lane < 8; ++lane) {
+                                const int64_t o = p.offsets[tap * p.os + g * 16 + h * 8 + lane];
+                                lo[h] = std::min(lo[h], o); hi[h] = std::max(hi[h], o);
+                            }
+                    if (hi[1] - lo[1] + 1 > C3_HALF_SPAN) continue;
+                    if (hi[0] - lo[0] + 1 > C3_HALF_SPAN) continue;
+                    p.c3_split[g] = 1;
+                    p.c3s_start[2 * g] = static_cast<int32_t>(lo[0]);
+                    p.c3s_start[2 * g + 1] = static_cast<int32_t>(lo[1]);
+                    p.c3s_mask0[2 * g] = m16s(row_floats - lo[0]);
+                    p.c3s_mask0[2 * g + 1] = m16s(row_floats - lo[1]);
+                    p.c3s_mask1[2 * g] = m16s(row_floats - lo[0] - 16);
+                    p.c3s_mask1[2 * g + 1] = m16s(row_floats - lo[1] - 16);
+                    int32_t* tbl = p.c3_idx8.data() + g * 64;
+                    for (int h = 0; h < 2; ++h)
+                        for (int tap = 0; tap < 4; ++tap)
+                            for (int lane = 0; lane < 8; ++lane)
+                                tbl[(h * 4 + tap) * 8 + lane] =
+                                    static_cast<int32_t>(p.offsets[tap * p.os + g * 16 + h * 8 + lane] - lo[h]);
+                }
+                if (std::count(p.c3_split.begin(), p.c3_split.end(), uint8_t{1}) == chunks) {
+                    p.fast = 0;   // nothing left on the gather path
+                }
+            }
         }
     }
     // Column tiles: multiple of 64 pixels (so each tile's output starts on a 64B
@@ -419,9 +477,9 @@ static std::shared_ptr<const Plan> get_plan(
     int64_t channels, bool channels_last, int64_t height_in, int64_t width_in,
     int64_t height_out, int64_t width_out, bool align_corners) {
     const Options opt = opt_snapshot();   // one consistent snapshot per call
-    const std::array<int64_t, 11> key = {
+    const std::array<int64_t, 12> key = {
         channels, channels_last, height_in, width_in, height_out, width_out, align_corners,
-        opt.vbmi, opt.pad_lines, opt.tile_pixels, opt.nhwc_fast};
+        opt.vbmi, opt.pad_lines, opt.tile_pixels, opt.nhwc_fast, opt.c3_split};
     if (opt.plan_cache == 0) {
         return build_plan(key, opt, channels, channels_last, height_in, width_in,
                           height_out, width_out, align_corners);
@@ -758,6 +816,26 @@ AVX512_TARGET static void bc_c3(const float* src, const Plan& p, float* dst, int
                                                         _mm512_cmpge_epi32_mask(ix, k32), ix, w2);
                 }
             }
+        } else if (p.c3_split[g]) {
+            // Split window: two 8-lane halves, each covered by <= 2 continuous
+            // masked window loads + one permutex2var per tap (was 4 gathers).
+            __m512 half[2][4];
+            for (int h = 0; h < 2; ++h) {
+                const float* w = src + p.c3s_start[2 * g + h];
+                const __m512 w0 = _mm512_maskz_loadu_ps(p.c3s_mask0[2 * g + h], w);
+                const __m512 w1 = _mm512_maskz_loadu_ps(p.c3s_mask1[2 * g + h], w + 16);
+                const int32_t* idx = p.c3_idx8.data() + g * 64 + h * 32;
+                for (int tap = 0; tap < 4; ++tap) {
+                    const __m512i ix = _mm512_castsi256_si512(
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx + tap * 8)));
+                    half[h][tap] = _mm512_permutex2var_ps(w0, ix, w1);   // lanes 8..15 unused
+                }
+            }
+            for (int tap = 0; tap < 4; ++tap) {
+                const __m512d vlo = _mm512_castps_pd(half[0][tap]);
+                const __m256d vhi = _mm256_castps_pd(_mm512_castps512_ps256(half[1][tap]));
+                v[tap] = _mm512_castpd_ps(_mm512_insertf64x4(vlo, vhi, 1));
+            }
         } else {
             for (int tap = 0; tap < 4; ++tap)
                 v[tap] = _mm512_i32gather_ps(_mm512_loadu_si512(p.offsets + tap * p.os + i), src, 4);
@@ -1019,6 +1097,7 @@ bool set_option(const std::string& name, int value) {
     else if (name == "tile_pixels") o.tile_pixels = value;
     else if (name == "min_work_per_thread") o.min_work_per_thread = value;
     else if (name == "nhwc_fast") o.nhwc_fast = value;
+    else if (name == "c3_split") o.c3_split = value;
     else if (name == "dmr_apx") o.dmr_apx = value;
     else if (name == "dmr_prefetchrst2") o.dmr_prefetchrst2 = value;
     else if (name == "dmr_movrs") o.dmr_movrs = value;
@@ -1138,7 +1217,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "AVX-512BW optimized bicubic resize for float32 tensors",
           py::arg("input"), py::arg("output_size"), py::arg("align_corners"));
     m.def("set_option", &bicubic::set_option,
-          "Ablation: vbmi | pack64 | pad_lines | plan_cache | tile_pixels | min_work_per_thread | nhwc_fast | dmr_apx | dmr_prefetchrst2 | dmr_movrs | auto_config",
+          "Ablation: vbmi | pack64 | pad_lines | plan_cache | tile_pixels | min_work_per_thread | nhwc_fast | c3_split | dmr_apx | dmr_prefetchrst2 | dmr_movrs | auto_config",
           py::arg("name"), py::arg("value"));
     m.def("set_auto_config", &bicubic::set_auto_config_enabled,
           "Enable/disable the per-call auto-configure (sweeps disable it)",
