@@ -131,7 +131,9 @@ BILINEAR_F32_DEFAULT_OPT_FLAG = 3
 BILINEAR_F32_DEFAULT_FUSION = -1                 # kernel runtime decides
 BILINEAR_F32_DEFAULT_MWPT = -1                   # legacy uncapped fork
 
-# Multi-threading-only knobs (no-op for a single thread: skipped there).
+# Multi-threading-only knobs (no-op for a single thread). In 1-thread runs
+# they are NOT dropped (a full Cartesian containing one would lose every
+# combo); each carrying entry is kept with the knob pinned to its default.
 MT_ONLY = {"min_parallel_bytes", "min_work_per_thread", "two_phase"}
 
 CSV_HEADER = [
@@ -188,6 +190,16 @@ def bicubic_f32_sweep(multi_thread):
     combos = [list(zip(names, values))
               for values in itertools.product(*BICUBIC_F32_VALUES.values())]
     return [("default", None)] + combos
+
+
+MT_ONLY_DEFAULTS = {
+    ("bilinear_u8", "min_parallel_bytes"): BILINEAR_U8_DEFAULT_MIN_PAR,
+    ("bilinear_u8", "min_work_per_thread"): BILINEAR_U8_DEFAULT_MWPT,
+    ("bicubic_u8", "two_phase"): BICUBIC_U8_DEFAULTS["two_phase"],
+    ("bicubic_u8", "min_work_per_thread"): BICUBIC_U8_DEFAULTS["min_work_per_thread"],
+    ("bilinear_f32", "min_work_per_thread"): BILINEAR_F32_DEFAULT_MWPT,
+    ("bicubic_f32", "min_work_per_thread"): BICUBIC_F32_DEFAULTS["min_work_per_thread"],
+}
 
 
 def _combo_label(entry):
@@ -303,11 +315,15 @@ def run_case(case, args, multi_thread, writer, modes):
             prev_mode = mode
 
         for entry in sweeps[mode]:
+            if not multi_thread and entry != ("default", None):
+                # Pin MT-only knobs to their defaults instead of dropping the
+                # combo (dropping would wipe every full-Cartesian entry that
+                # carries min_work_per_thread).
+                entry = [(n, MT_ONLY_DEFAULTS.get((mode, n), v))
+                         if n in MT_ONLY else (n, v) for n, v in entry]
+                # Dedupe consecutive resulting duplicates is unnecessary:
+                # sweep lists never repeat identical entries.
             opt_name, opt_value = _combo_label(entry)
-            if any(name in MT_ONLY for name, _ in
-                   (entry if entry != ("default", None) else ())) \
-                    and not multi_thread:
-                continue
 
             call_kwargs = apply[mode](entry)
 
