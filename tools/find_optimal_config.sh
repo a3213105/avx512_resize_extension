@@ -196,22 +196,9 @@ PY_ARGS=(--summary-out "$SUMMARY_OUT" --modes $MODES)
 [[ -n "$ITERS" ]] && PY_ARGS+=(--iters "$ITERS")
 [[ -n "$WARMUP" ]] && PY_ARGS+=(--warmup "$WARMUP")
 
-# "0 1 2 3" -> "0-3" style cpu list for taskset
+# "0 1 2 3" -> "0-3" style cpu list for taskset (helper in cpu_list_compact.py)
 cpu_list_compact() {
-    python3 - "$1" <<'PYEOF'
-import sys
-ids = sorted(int(x) for x in sys.argv[1].split())
-ranges, start, prev = [], None, None
-for i in ids:
-    if start is None:
-        start = prev = i; continue
-    if i == prev + 1:
-        prev = i; continue
-    ranges.append((start, prev)); start = prev = i
-if start is not None:
-    ranges.append((start, prev))
-print(",".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges))
-PYEOF
+    "$PYTHON_CMD" "$SCRIPT_DIR/cpu_list_compact.py" "$1"
 }
 
 run_group() {
