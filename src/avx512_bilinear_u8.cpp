@@ -305,6 +305,13 @@ struct H16Table {
     int64_t row_bytes = 0;
     int64_t max_gather_end = 0;
     int channels = 1;
+    // Lookup Table Compression: for a periodic scale (e.g. an integer ratio
+    // upscale) blocks repeat their idx/mult with period `period`; the kernel
+    // uses block [b % period] as the template for b < full_blocks. The meta
+    // (mode/window/step) stays per-block, since only the L/R indices and the
+    // mulhrs multipliers repeat. 0 = no period found.
+    int period = 0;
+    int64_t full_blocks = 0;     // unpadded blocks covered by the period
     AlignedVec<H16Block> block;
     std::vector<H16Meta> meta;
     int64_t count_w64 = 0, count_w128 = 0, count_split = 0, count_gather = 0, count_quarter = 0;
@@ -412,6 +419,34 @@ H16Table build_h16_table(const AxisWeights& ax, int64_t width_in, int64_t width_
                 // C == 4: second dword gather at L + 4 (masked by step).
                 const int64_t gather_end = (C <= 3 || R[k] == L[k]) ? L[k] + 4 : R[k] + 4;
                 t.max_gather_end = std::max(t.max_gather_end, gather_end);
+            }
+        }
+    }
+    // Periodic-table detection (Lookup Table Compression): exact-ratio scales
+    // produce a periodic interior — idx/mult bitwise-identical every p blocks
+    // (window-relative only; e.g. 2x upscale has a constant 0.5 multiplier and
+    // an affine index). Window-type modes only: a GATHER block's step bits
+    // live in meta and are not compared. Block 0 and the tail carry clamp
+    // edges, so only interior blocks [1, full-2) are compared, with block 1
+    // as the template base; h16_row substitutes the run [1, full_blocks).
+    if (t.blocks >= 3) {
+        const int64_t full = t.elements / 32;   // unpadded blocks
+        const int max_p = static_cast<int>(std::min<int64_t>(32, full));
+        for (int p = 1; p <= max_p && t.period == 0; ++p) {
+            // interior template base = block 1; eligible reps: blocks 1..full-2
+            const int64_t reps = (full - 2) / p;
+            if (reps < 1) break;
+            bool same = true;
+            for (int64_t b = 2; b < 1 + reps * p && same; ++b) {
+                const int64_t tidx = 1 + (b - 1) % p;
+                same = t.meta[b].mode == t.meta[tidx].mode &&
+                       t.meta[b].mode != H16_GATHER &&
+                       std::memcmp(t.block[b].idx, t.block[tidx].idx, 128) == 0 &&
+                       std::memcmp(t.block[b].mult, t.block[tidx].mult, 64) == 0;
+            }
+            if (same) {
+                t.period = p;
+                t.full_blocks = 1 + reps * p;
             }
         }
     }
@@ -616,9 +651,18 @@ AVX512_VBMI_TARGET static void h16_row(const uint8_t* row, uint8_t* dst, const H
     const H16Block* blk = t.block.data();
     const H16Meta* meta = t.meta.data();
     for (int64_t b = 0; b < t.blocks; b += 2) {
-        const __m512i lo = h16_block(row, t, blk[b], meta[b], gather_safe, gather_index);
+        // Periodic table: index/multiplier from the interior template run
+        // (blocks [1, full_blocks)); block 0 and the tail keep their own data.
+        // The per-block meta (mode/window) is unchanged, so output is identical.
+        const auto tpl = [&](int64_t x) -> const H16Block& {
+            return t.period && x >= 1 && x < t.full_blocks
+                ? blk[1 + (x - 1) % t.period] : blk[x];
+        };
+        const H16Block& b0 = tpl(b);
+        const H16Block& b1r = tpl(b + 1);
+        const __m512i lo = h16_block(row, t, b0, meta[b], gather_safe, gather_index);
         const __m512i hi = b + 1 < t.blocks
-            ? h16_block(row, t, blk[b + 1], meta[b + 1], gather_safe, gather_index)
+            ? h16_block(row, t, b1r, meta[b + 1], gather_safe, gather_index)
             : _mm512_setzero_si512();
         const __m512i packed = _mm512_permutex2var_epi8(lo, even_bytes, hi);
         const int64_t e0 = b * 32;
@@ -963,6 +1007,7 @@ pybind11::dict plan_info(
     d["h16_w128"] = p.h16.count_w128;
     d["h16_split"] = p.h16.count_split;
     d["h16_quarter"] = p.h16.count_quarter;
+    d["h16_period"] = p.h16.period;
     d["h16_gather"] = p.h16.count_gather;
     d["v16_rows"] = p.v16_rows;
     d["v_rows"] = p.need_v ? p.h_out : 0;
