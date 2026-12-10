@@ -187,18 +187,14 @@ echo ""
 
 # ---------------------------------------------------------------------------
 # Extra args passed to every worker instance.
-# ---------------------------------------------------------------------------
-PY_ARGS=(--csv-out "$CSV_OUT" --summary-out "$SUMMARY_OUT" --modes $MODES)
+# Each worker appends to its OWN private CSV (P0: parallel appends into a
+# single shared file can interleave mid-line and corrupt rows); the parent
+# merges the per-worker files into the run CSV after each wave.
+PY_ARGS=(--summary-out "$SUMMARY_OUT" --modes $MODES)
 [[ ${#PROFILES[@]} -gt 0 ]] && PY_ARGS+=("${PROFILES[@]}")
 [[ "$QUICK" = true && ${#PROFILES[@]} -eq 0 ]] && PY_ARGS+=(--quick)
 [[ -n "$ITERS" ]] && PY_ARGS+=(--iters "$ITERS")
 [[ -n "$WARMUP" ]] && PY_ARGS+=(--warmup "$WARMUP")
-
-# Pre-create the shared CSV with its header row so parallel workers only
-# append data rows (avoids racy duplicate headers between instances).
-printf '%s\n' "test_case,mode,layout,option_name,option_value,threads,avg_ms,p95_ms,torch_ref_ms,speedup_vs_torch,source" \
-    > "$CSV_OUT"
-PY_ARGS+=(--no-header)
 
 # "0 1 2 3" -> "0-3" style cpu list for taskset
 cpu_list_compact() {
@@ -222,6 +218,7 @@ run_group() {
     # $1=threads  $2=group cpus (space separated)  $3=shard index  $4=shard count
     local t="$1" gcpus="$2" sidx="$3" scount="$4"
     local tag="t${t}_g${sidx}"
+    local worker_csv="$LOG_DIR/${tag}.csv"   # private: no cross-worker appends
     local pin=()
     if $PIN_WITH_NUMACTL; then
         pin=(numactl --cpunodebind="$NUMA_NODES" --membind="$NUMA_NODES")
@@ -232,7 +229,7 @@ run_group() {
     OMP_NUM_THREADS="$t" "${pin[@]}" $PYTHON_CMD "$SCRIPT_DIR/find_optimal_config.py" \
         --results-dir "$RESULTS_DIR" --threads "$t" \
         --shard-count "$scount" --shard-index "$sidx" \
-        --no-header \
+        --csv-out "$worker_csv" --no-header \
         "${PY_ARGS[@]}" \
         > "$LOG_DIR/${tag}.log" 2>&1 &
 }
@@ -242,6 +239,9 @@ run_group() {
 # ---------------------------------------------------------------------------
 for t in $THREADS; do
     [[ "$t" -lt 1 ]] && die "thread count must be >= 1"
+    [[ -n "$ITERS" && "$ITERS" -lt 1 ]] && die "--iters must be >= 1"
+    [[ -n "$WARMUP" && "$WARMUP" -lt 0 ]] && die "--warmup must be >= 0"
+    [[ -n "$JOBS" && "$JOBS" -lt 1 ]] && die "--jobs must be >= 1"
 
     # Number of (case, mode) work units for this thread count (bounds the
     # useful shard count; the python side packs units LPT-style per shard).
@@ -276,7 +276,24 @@ for t in $THREADS; do
         wait "$pid" || fail=$((fail+1))
     done
     [[ "$fail" -gt 0 ]] && die "$fail instance(s) failed for threads=$t (see $LOG_DIR)"
-    echo -e "${GREEN}  all ${n_groups} group(s) done for threads=${t}${NC}"
+
+    # Merge the wave's private worker CSVs into the run CSV (single writer,
+    # sequentially — cannot interleave). Header arrives from the first file.
+    local merge_fail=0
+    : > "$CSV_OUT.tmp"
+    for (( g=0; g<n_groups; g++ )); do
+        wc="$LOG_DIR/t${t}_g${g}.csv"
+        if [[ ! -s "$wc" ]]; then
+            echo -e "${RED}  WARNING: empty worker CSV $wc${NC}"
+            merge_fail=1
+            continue
+        fi
+        cat "$wc" >> "$CSV_OUT.tmp"
+    done
+    [[ "$merge_fail" -gt 0 ]] && die "missing worker CSV(s) for threads=$t"
+    mv "$CSV_OUT.tmp" "$CSV_OUT"
+    rows=$(( $(wc -l < "$CSV_OUT") ))
+    echo -e "${GREEN}  all ${n_groups} group(s) done for threads=${t} (${rows} CSV lines)${NC}"
     echo ""
 done
 

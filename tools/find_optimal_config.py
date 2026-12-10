@@ -35,8 +35,12 @@ import sys
 import os
 import csv
 import time
+import shutil
+import tempfile
 import argparse
 import itertools
+import threading
+import multiprocessing
 from datetime import datetime
 from pathlib import Path
 
@@ -301,6 +305,16 @@ def run_case(case, args, multi_thread, writer, modes):
         "bicubic_f32": bicubic_f32_sweep(multi_thread),
     }
 
+    # Reference outputs for the correctness gate: the default configuration
+    # is the release-verified path, so its output is the ground truth every
+    # other option combination must reproduce. One reference per (case,
+    # mode), computed once with all knobs at their defaults.
+    _REF_OUTPUT = {}
+    for mode in modes:
+        kind = mode.split("_")[-1]          # u8 | f32
+        apply[mode](("default", None))
+        _REF_OUTPUT[(case_name, mode)] = avx.resize(inputs[kind], size, mode=mode)
+
     prev_mode = None
     for mode in modes:
         kind = mode.split("_")[-1]          # u8 | f32
@@ -328,15 +342,59 @@ def run_case(case, args, multi_thread, writer, modes):
             call_kwargs = apply[mode](entry)
 
             try:
-                ams, p95 = _time_fn(
-                    lambda: avx.resize(x, size, mode=mode, **call_kwargs),
-                    args.warmup, args.iters)
-                source = "kernel"
-            except Exception:
-                # The kernel rejects this configuration/geometry. Record
-                # torch's native path as the result, speedup 1.0x.
-                ams, p95 = torch_ref, torch_ref
-                source = TORCH_FALLBACK_SOURCE
+                got = avx.resize(x, size, mode=mode, **call_kwargs)
+            except Exception as e:
+                # The kernel rejects this configuration/geometry. Classify by
+                # the extension's RuntimeError contract so genuine harness
+                # errors are not silently ranked as 1.0x torch rows.
+                msg = str(e)
+                if isinstance(e, RuntimeError) and "Falling back to PyTorch" in msg:
+                    ams, p95 = torch_ref, torch_ref
+                    source = TORCH_FALLBACK_SOURCE
+                    writer.writerow([
+                        case_name, mode, layout,
+                        opt_name,
+                        "" if opt_value is None else str(opt_value),
+                        args.threads,
+                        round(ams, 5), round(p95, 5),
+                        round(torch_ref, 5),
+                        round(torch_ref / ams, 3) if ams > 0 else 0.0,
+                        source,
+                    ])
+                    continue
+                print(f"    ERROR {case_name} [{mode}] {opt_name}: "
+                      f"{type(e).__module__}.{type(e).__name__}: {msg[:120]}",
+                      file=sys.stderr, flush=True)
+                raise SystemExit(f"kernel call failed on {case_name} "
+                                 f"[{mode}] {opt_name}")
+
+            # Correctness gate (P1): a config that changes the output must
+            # never win the ranking. u8 modes are bit-exact vs torch's native
+            # path; f32 modes are near-ULP, so check an absolute tolerance.
+            tol = 1e-5 if kind == "u8" else 2e-5
+            ref_out = _REF_OUTPUT[(case_name, mode)]
+            if kind == "u8":
+                ok = torch.equal(got, ref_out)
+            else:
+                ok = torch.allclose(got, ref_out, rtol=0.0, atol=tol)
+            if not ok:
+                d = (got.float() - ref_out.float()).abs().max().item()
+                print(f"    WRONG OUTPUT {case_name} [{mode}] "
+                      f"{opt_name}: max|diff|={d:.3g} > {tol:g}",
+                      file=sys.stderr, flush=True)
+                writer.writerow([
+                    case_name, mode, layout,
+                    opt_name,
+                    "" if opt_value is None else str(opt_value),
+                    args.threads,
+                    "", "", "", "", "WRONG_OUTPUT",
+                ])
+                continue
+
+            ams, p95 = _time_fn(
+                lambda: avx.resize(x, size, mode=mode, **call_kwargs),
+                args.warmup, args.iters)
+            source = "kernel"
 
             writer.writerow([
                 case_name, mode, layout,
@@ -358,8 +416,8 @@ def generate_summary(csv_path, summary_path):
             if row.get("test_case") in (None, "test_case"):
                 continue   # duplicated header row (parallel appends)
             src = row.get("source", "kernel")
-            if src == TORCH_FALLBACK_SOURCE:
-                continue   # kernel-unsupported row: excluded from ranking
+            if src in (TORCH_FALLBACK_SOURCE, "WRONG_OUTPUT"):
+                continue   # fallback rows and failed correctness are excluded
             k = (row["test_case"], row["mode"], row["option_name"], row["threads"])
             by_case_mode_opt.setdefault(k, []).append(
                 (row["option_value"] or "default", float(row["avg_ms"]),
@@ -444,6 +502,32 @@ def main():
                              "workers append into a CSV the parent already "
                              "created with the header)")
     args = parser.parse_args()
+
+    # Sweep-parameter sanity (P2): catch degenerate configs before a
+    # multi-hour run wastes the machine.
+    positive = {"--iters": args.iters, "--warmup": args.warmup,
+                "--threads": args.threads}
+    for flag, v in positive.items():
+        if v < 1:
+            parser.error(f"{flag} must be >= 1 (got {v})")
+    if args.shard_count < 1:
+        parser.error("--shard-count must be >= 1")
+    if not 0 <= args.shard_index < args.shard_count:
+        parser.error(f"--shard-index must be in [0, {args.shard_count - 1}]")
+
+    # Warn loudly if the process cannot actually use the labeled thread
+    # count on its pinned CPUs (taskset cgroup restrictions would silently
+    # mislabel every row). torch's thread pool honours affinity; OpenMP
+    # honours OMP_NUM_THREADS, so compare against the affinity width.
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except AttributeError:
+        avail = multiprocessing.cpu_count()
+    if avail < args.threads and not args.list_shard_count:
+        print(f"WARNING: only {avail} CPUs usable by this process but "
+              f"--threads={args.threads}; rows would be mislabeled. "
+              "Check the taskset/cgroup pinning.", file=sys.stderr, flush=True)
+        sys.exit(1)
 
     results_dir = Path(args.results_dir)
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
