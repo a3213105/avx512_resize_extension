@@ -101,16 +101,16 @@ BICUBIC_U8_DEFAULTS = {
 }
 
 # bicubic_f32 full Cartesian sweep space (all knobs bit-identical outputs, so
-# every combination is pure perf). c3_split is fixed off by default (P0 batch
-# 1 measured it neutral) and stays out of the default sweep; nhwc_fast covers
-# the VBMI-aware NHWC decision. 2*2*3*3*3*3*3*3 = 2916 combos/(case, threads).
+# every combination is pure perf): 2*3*3*3*3*4*3 = 1944 combos/(case, threads).
+# c3_split stays 0 (P0 batch 1 measured it neutral) and is not swept here;
+# nhwc_fast only has -1/0 because 1 equals the VBMI-aware runtime decision.
 BICUBIC_F32_VALUES = {
     "nhwc_fast": (-1, 0),
-    "vbmi": (-1, 1),
+    "vbmi": (-1, 0, 1),
     "pack64": (-1, 0, 1),
     "pad_lines": (-1, 0, 1),
     "plan_cache": (-1, 0, 1),
-    "tile_pixels": (0, 64, 128),
+    "tile_pixels": (0, 64, 128, 256),
     "min_work_per_thread": (0, 32768, 65536),
 }
 BICUBIC_F32_DEFAULTS = {
