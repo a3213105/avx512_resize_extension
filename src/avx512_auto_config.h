@@ -60,6 +60,24 @@ inline bool is_obvious_upscale(int64_t h_in, int64_t w_in,
     return hs > 1.4 || ws > 1.4;
 }
 
+// Work-aware thread selection (plan item: Adaptive Thread Selection).
+//   min_work_per_thread  : bytes of per-thread work below which threads are
+//                          given up; 0 disables the capping. If -1 the pool
+//                          is returned uncapped apart from the row split.
+//   row_count            : no point in forking more threads than rows.
+// Bicubic kernels used to duplicate this clamp at every driver site; the
+// bilinear kernels now use it too.
+inline int clamp_threads_by_work(int64_t total_work_bytes, int64_t row_count,
+                                 int64_t min_work_per_thread) {
+    int threads = runtime_thread_count();
+    if (min_work_per_thread > 0 && total_work_bytes > 0)
+        threads = static_cast<int>(std::min<int64_t>(
+            threads, std::max<int64_t>(1, total_work_bytes / min_work_per_thread)));
+    if (row_count > 0)
+        threads = static_cast<int>(std::min<int64_t>(threads, row_count));
+    return std::max(1, threads);
+}
+
 // ---------------------------------------------------------------------------
 // bilinear_u8 (_C_bilinear_u8)
 //   opt_flag             : bit0 = 16-bit vertical, bit1 = 16-bit horizontal.
@@ -73,6 +91,9 @@ inline bool is_obvious_upscale(int64_t h_in, int64_t w_in,
 struct BilinearU8Config {
     int opt_flag = 3;                  // V16 | H16 (bit-exact, fastest)
     int64_t min_parallel_bytes = 16384;
+    // Fork-width cap in output bytes per thread (plan item: Work-aware
+    // Thread Scheduling); -1 = the legacy full-pool fork.
+    int64_t min_work_per_thread = -1;
 };
 
 inline BilinearU8Config auto_configure_bilinear_u8(
@@ -94,8 +115,10 @@ inline BilinearU8Config auto_configure_bilinear_u8(
         cfg.min_parallel_bytes = threads <= 4 ? 16384 : 65536;
     } else {
         cfg.min_parallel_bytes = 65536;                      // favour serial for small maps
-    }
-    return cfg;
+    }    // Calibrated 64T sweeps with the gather-weighted work estimate: capping
+    // the fork at 64K bytes-equivalent per thread wins up to 1.6x on medium
+    // geometries and never regresses >5%; narrow pools keep the full fork.
+    cfg.min_work_per_thread = threads <= 4 ? 0 : 65536;    return cfg;
 }
 
 // ---------------------------------------------------------------------------
@@ -125,13 +148,14 @@ inline BicubicU8Config auto_configure_bicubic_u8(
     const int threads = runtime_thread_count();
     const int64_t max_dim = std::max(h_in, w_in);
 
-    // two_phase from the scale ratio (shared helpers above).
+    // two_phase from the scale ratio (shared helpers above). Recalibrated
+    // A/B (P0-1 compact buffer): even obvious upscales prefer the per-thread
+    // ring except for very large global tables, which the driver's cost model
+    // now detects — so only strong downscales pin the ring.
     if (is_strong_downscale(h_in, w_in, h_out, w_out))
         cfg.two_phase = 0;                                      // ring
-    else if (is_obvious_upscale(h_in, w_in, h_out, w_out))
-        cfg.two_phase = 1;                                      // two-phase
     else
-        cfg.two_phase = -1;                                     // near 1:1: runtime decides
+        cfg.two_phase = -1;                                     // runtime decides
 
     if (batch_size > 1) {
         cfg.min_work_per_thread = 0;                            // batches always parallel
@@ -152,17 +176,32 @@ inline BicubicU8Config auto_configure_bicubic_u8(
 //   The sweep shows opt_flag=3 wins for every size/threads/layout, and the
 //   FP32 NHWC fast lookups (rgb_path != legacy) win for every NHWC geometry —
 //   so the config is constant.
+//   min_work_per_thread caps the fork width (plan item: Work-aware OpenMP
+//   Scheduling); -1 keeps the legacy uncapped fork for the row_count > 8 case.
 // ---------------------------------------------------------------------------
 struct BilinearF32Config {
     int opt_flag = 3;
+    int64_t min_work_per_thread = -1;
 };
 
 inline BilinearF32Config auto_configure_bilinear_f32(
     int64_t batch_size, int64_t h_in, int64_t w_in,
     int64_t h_out, int64_t w_out, bool is_channels_last) {
-    (void)batch_size; (void)h_in; (void)w_in; (void)h_out; (void)w_out;
-    (void)is_channels_last;
-    return BilinearF32Config{};
+    (void)batch_size; (void)is_channels_last;
+    BilinearF32Config cfg;
+    const int threads = runtime_thread_count();
+
+    // Calibrated 16T/64T sweeps: the fork-width cap only pays off on wide
+    // pools; 16T prefers the plain row cap, and the small-up case gains
+    // from the 64K/thread limit (1.5x vs the full-pool fork).
+    if (threads <= 2) {
+        cfg.min_work_per_thread = -1;        // narrow pool: legacy behaviour
+    } else if (threads < 32) {
+        cfg.min_work_per_thread = 0;         // cap by rows only
+    } else {
+        cfg.min_work_per_thread = 65536;
+    }
+    return cfg;
 }
 
 // ---------------------------------------------------------------------------

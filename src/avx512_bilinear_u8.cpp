@@ -72,6 +72,11 @@ using avx512_resize::AlignedVec;   // 64B-aligned plan lookup vectors
 // OpenMP fork/join (tunable from Python).
 std::atomic<int64_t> g_min_parallel_bytes{16384};
 
+// Plan item: Work-aware Thread Scheduling. Fork-width cap in output bytes per
+// thread (-1 = legacy full-pool fork, 0 = always the whole pool). The fork
+// still only happens when the min_parallel_bytes gate above opens.
+std::atomic<int64_t> g_min_work_per_thread{-1};
+
 // Optimization switches for A/B measurement (all produce identical output).
 enum OptFlags : int {
     OPT_V16 = 1,     // 16-bit vertical kernel
@@ -788,12 +793,26 @@ void run_plan(const Plan& p, const uint8_t* input, uint8_t* output, int64_t batc
     const int64_t total_in = streams * p.plane_in;
     const bool parallel = rows > 1 &&
         streams * p.plane_out >= g_min_parallel_bytes.load(std::memory_order_relaxed);
+    // Work-aware fork width (plan item: Adaptive Thread Selection). The raw
+    // output bytes underweight the C=1 deep-downscale case, where almost the
+    // whole horizontal pass is dword GATHERs (~4x the cost of a permute
+    // window); scale the work by the gather fraction of the horizontal table.
+    double cost_per_row = static_cast<double>(p.row_out);
+    if (p.need_h) {
+        const double gf = p.h16.valid
+            ? p.h16.count_gather / static_cast<double>(std::max<int64_t>(p.h16.blocks, 1))
+            : 0.5;   // 32-bit path: gather-like by construction
+        cost_per_row *= 1.0 + 3.0 * gf;
+    }
+    const int64_t mwpt = g_min_work_per_thread.load(std::memory_order_relaxed);
+    const int thread_count = avx512_resize::clamp_threads_by_work(
+        static_cast<int64_t>(rows * cost_per_row), rows, mwpt);
     const int flags = g_opt_flags.load(std::memory_order_relaxed);
     const bool use_v16 = (flags & OPT_V16) != 0;
     const bool use_h16 = (flags & OPT_H16) != 0 && p.h16.valid;
     const int64_t gather_end = use_h16 ? p.h16.max_gather_end : p.h.max_gather_end;
 
-    #pragma omp parallel if (parallel)
+    #pragma omp parallel if (parallel) num_threads(thread_count)
     {
         const int tid = omp_get_thread_num();
         const int nth = omp_get_num_threads();
@@ -911,6 +930,8 @@ torch::Tensor resize_u8(
         u8bilinear::g_opt_flags.store(cfg.opt_flag, std::memory_order_relaxed);
         u8bilinear::g_min_parallel_bytes.store(cfg.min_parallel_bytes,
                                                std::memory_order_relaxed);
+        u8bilinear::g_min_work_per_thread.store(cfg.min_work_per_thread,
+                                                std::memory_order_relaxed);
     }
     const auto plan = get_plan(key, sh, sw);
     run_plan(*plan, input.data_ptr<uint8_t>(), output.data_ptr<uint8_t>(), N);
@@ -952,6 +973,15 @@ void set_min_parallel_bytes(int64_t bytes) {
     u8bilinear::g_auto_config_enabled.store(false, std::memory_order_relaxed);
     u8bilinear::g_min_parallel_bytes.store(bytes);
 }
+// Plan item: Work-aware Thread Scheduling (-1 legacy full pool, 0 uncapped,
+// >0 cap bytes per thread); an explicit pin disables the auto-configure.
+void set_min_work_per_thread(int64_t bytes) {
+    u8bilinear::g_auto_config_enabled.store(false, std::memory_order_relaxed);
+    u8bilinear::g_min_work_per_thread.store(bytes);
+}
+int64_t get_min_work_per_thread() {
+    return u8bilinear::g_min_work_per_thread.load(std::memory_order_relaxed);
+}
 void set_opt_flags(int flags) {
     u8bilinear::g_auto_config_enabled.store(false, std::memory_order_relaxed);
     u8bilinear::g_opt_flags.store(flags & u8bilinear::OPT_ALL);
@@ -980,6 +1010,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("set_min_parallel_bytes", &set_min_parallel_bytes,
           "Output bytes per call below which OpenMP is not used (default 16384)",
           pybind11::arg("bytes"));
+    m.def("set_min_work_per_thread", &set_min_work_per_thread,
+          "Fork-width cap in output bytes per thread (-1 full pool, 0 uncapped)",
+          pybind11::arg("bytes"));
+    m.def("get_min_work_per_thread", &get_min_work_per_thread,
+          "Current per-thread work cap");
     m.def("set_opt_flags", &set_opt_flags,
           "A/B switches (global): bit0 = 16-bit vertical, bit1 = 16-bit horizontal (default 3)",
           pybind11::arg("flags"));

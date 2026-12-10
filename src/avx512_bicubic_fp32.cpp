@@ -919,13 +919,8 @@ static void bicubic_resize_driver_base(
 
     int threads = 1;
 #ifdef _OPENMP
-    threads = omp_get_max_threads();
-    if (opt.min_work_per_thread > 0) {
-        const int64_t work = row_count * p.row_work;
-        threads = static_cast<int>(std::max<int64_t>(
-            1, std::min<int64_t>(threads, work / opt.min_work_per_thread)));
-    }
-    threads = static_cast<int>(std::min<int64_t>(threads, row_count));
+    threads = avx512_resize::clamp_threads_by_work(
+        row_count * p.row_work, row_count, opt.min_work_per_thread);
 #endif
 
     #pragma omp parallel num_threads(threads) if (threads > 1)
@@ -1004,13 +999,8 @@ DMR_APX_ATTR static void bicubic_resize_driver_apx(
 
     int threads = 1;
 #ifdef _OPENMP
-    threads = omp_get_max_threads();
-    if (opt.min_work_per_thread > 0) {
-        const int64_t work = row_count * p.row_work;
-        threads = static_cast<int>(std::max<int64_t>(
-            1, std::min<int64_t>(threads, work / opt.min_work_per_thread)));
-    }
-    threads = static_cast<int>(std::min<int64_t>(threads, row_count));
+    threads = avx512_resize::clamp_threads_by_work(
+        row_count * p.row_work, row_count, opt.min_work_per_thread);
 #endif
 
     #pragma omp parallel num_threads(threads) if (threads > 1)

@@ -55,6 +55,10 @@ std::atomic<int> g_opt_flags{OPT_ALL};
 // -1 auto (decide from the plan's shared-row fraction), 0 never, 1 always.
 std::atomic<int> g_fusion_opt{-1};
 
+// Plan item: Work-aware OpenMP Scheduling. Fork-width cap in output bytes per
+// thread; -1 = legacy full-pool fork, 0 = always the whole pool.
+std::atomic<int64_t> g_min_work_per_thread{-1};
+
 // Per-call auto-configure master switch (rules in avx512_auto_config.h).
 // Any explicit set_opt_flags call (e.g. from the tuning harness) disables it
 // so pinned values are kept.
@@ -575,7 +579,16 @@ void bilinear_resize_kernel_impl(
     const bool fuse = row_count > 8 &&
         (fusion_opt > 0 || (fusion_opt == -1 && plan.v_shared < 0.10f));
 
-    #pragma omp parallel if (row_count > 8)
+    // Work-aware fork width (plan item: Adaptive Thread Selection); capped by
+    // the output bytes each thread would be handed and by the row count.
+    const int64_t mwpt = g_min_work_per_thread.load(std::memory_order_relaxed);
+    const int thread_count = fuse
+        ? avx512_resize::runtime_thread_count()               // fused: one pass, no cap (except rows)
+        : avx512_resize::clamp_threads_by_work(
+              row_count * row_work * static_cast<int64_t>(sizeof(float)),
+              row_count, mwpt);
+
+    #pragma omp parallel if (row_count > 8) num_threads(thread_count)
     {
         const int thread_id = omp_get_thread_num();
         const int thread_count = omp_get_num_threads();
@@ -722,6 +735,8 @@ torch::Tensor avx512_bilinear_resize(
         const auto cfg = avx512_resize::auto_configure_bilinear_f32(
             N, H_in, W_in, H_out, W_out, is_channels_last);
         g_opt_flags.store(cfg.opt_flag, std::memory_order_relaxed);
+        g_min_work_per_thread.store(cfg.min_work_per_thread,
+                                    std::memory_order_relaxed);
     }
     torch::Tensor output;
     if (is_channels_last) {
@@ -769,6 +784,16 @@ int get_opt_flags() { return g_opt_flags.load(std::memory_order_relaxed); }
 void set_fusion(int mode) { g_fusion_opt.store(mode, std::memory_order_relaxed); }
 int get_fusion() { return g_fusion_opt.load(std::memory_order_relaxed); }
 
+// Plan item: Work-aware OpenMP Scheduling (-1 legacy full pool, 0 uncapped,
+// >0 cap bytes per thread); an explicit pin disables the auto-configure.
+void set_min_work_per_thread(int64_t bytes) {
+    g_auto_config_enabled.store(false, std::memory_order_relaxed);
+    g_min_work_per_thread.store(bytes, std::memory_order_relaxed);
+}
+int64_t get_min_work_per_thread() {
+    return g_min_work_per_thread.load(std::memory_order_relaxed);
+}
+
 std::string get_version() { return "0.6.0-fp32-nhwc"; }
 
 std::string get_build_info() {
@@ -803,6 +828,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("set_fusion", &set_fusion, "-1 auto, 0 never, 1 always: H/V row fusion",
           py::arg("mode"));
     m.def("get_fusion", &get_fusion, "Current fusion mode");
+    m.def("set_min_work_per_thread", &set_min_work_per_thread,
+          "Fork-width cap in output bytes per thread (-1 full pool, 0 uncapped)",
+          py::arg("bytes"));
+    m.def("get_min_work_per_thread", &get_min_work_per_thread,
+          "Current per-thread work cap");
     m.def("has_avx512bw", &check_avx512bw, "Check if AVX-512BW is available at runtime");
     m.def("get_version", &get_version, "Get extension version");
     m.def("get_build_info", &get_build_info, "Get build information");

@@ -847,16 +847,19 @@ void bicubic_resize_u8(
 
     int threads = 1;
 #ifdef _OPENMP
-    threads = omp_get_max_threads();
     const Options opt = opt_snapshot();   // driver-only knobs, one snapshot per call
-    if (opt.min_work_per_thread > 0) {
-        threads = static_cast<int>(std::max<int64_t>(
-            1, std::min<int64_t>(threads, rows * p.out_row / opt.min_work_per_thread)));
-    }
-    threads = static_cast<int>(std::min<int64_t>(threads, rows));
+    threads = avx512_resize::clamp_threads_by_work(
+        rows * p.out_row, rows, opt.min_work_per_thread);
 #endif
 
     // ---- two-phase decision ----
+    // Calibrated A/B (16T/64T, P0-1 compact buffer): the redundancy ratio
+    // alone does not predict the winner — two-phase only amortises the tmp
+    // round-trip + barrier when the global horizontal pass is large relative
+    // to the pool (>= ~0.5 MB of horizontal work per thread) and the pool is
+    // not so wide that the barrier dominates (<= 32 threads). Example: the
+    // 1920x3840 -> 3840x1920 map wins 1.44x at 16T; every >=512 px table
+    // tested loses 10-25% on ring-independent shapes.
     bool two_phase = false;
     if (threads > 1 && need_h && p.need_v && opt.two_phase != 0) {
         if (opt.two_phase > 0) {
@@ -867,7 +870,9 @@ void bicubic_resize_u8(
                 ring_total += ring_rows(p, rows * t / threads, rows * (t + 1) / threads);
             }
             const int64_t once = planes * static_cast<int64_t>(p.rows_needed.size());
-            two_phase = ring_total * 5 > once * 6;  // > 20% redundant horizontal work
+            const int64_t once_bytes = once * p.in_row;
+            two_phase = ring_total * 5 > once * 6 &&   // redundant ring work
+                        once_bytes / threads >= 512 * 1024 && threads <= 32;
         }
     }
 
