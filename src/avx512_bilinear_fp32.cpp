@@ -60,24 +60,8 @@ void set_auto_config_enabled(bool enabled) {
     g_auto_config_enabled.store(enabled, std::memory_order_relaxed);
 }
 
-template <typename T, size_t Alignment = 64>
-struct AlignedAllocator {
-    using value_type = T;
-    static_assert(Alignment >= alignof(T));
-    AlignedAllocator() = default;
-    template <typename U> struct rebind { using other = AlignedAllocator<U, Alignment>; };
-    template <typename U> AlignedAllocator(const AlignedAllocator<U, Alignment>&) {}
-    T* allocate(std::size_t n) {
-        return static_cast<T*>(::operator new[](n * sizeof(T), std::align_val_t{Alignment}));
-    }
-    void deallocate(T* ptr, std::size_t) noexcept {
-        ::operator delete[](ptr, std::align_val_t{Alignment});
-    }
-    template <typename U> bool operator==(const AlignedAllocator<U, Alignment>&) const { return true; }
-    template <typename U> bool operator!=(const AlignedAllocator<U, Alignment>&) const { return false; }
-};
-template <typename T>
-using AlignedVec = std::vector<T, AlignedAllocator<T>>;
+// 64B-aligned plan lookup vectors (avx512_resize_common.h).
+using avx512_resize::AlignedVec;
 
 struct ThreadRowCache {
     float* base = nullptr;

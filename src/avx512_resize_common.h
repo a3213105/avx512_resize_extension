@@ -4,7 +4,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <optional>
+#include <vector>
 
 #if __cplusplus >= 202002L
 #include <bit>
@@ -164,6 +167,50 @@ AVX512_TARGET inline uint64_t double_to_bits(double value) {
     return bits;
 #endif
 }
+
+// ---------------------------------------------------------------------------
+// Allocation helpers shared by the four kernels' lookup tables and scratch.
+// ---------------------------------------------------------------------------
+
+inline int64_t round_up(int64_t v, int64_t m) { return (v + m - 1) / m * m; }
+
+// Grow-only, 64B-aligned, uninitialised buffer (per-thread scratch rows).
+struct AlignedBuffer {
+    std::unique_ptr<uint8_t[]> raw;
+    size_t capacity = 0;
+    uint8_t* ptr = nullptr;
+    uint8_t* get(size_t bytes) {
+        bytes = round_up(static_cast<int64_t>(bytes), 64);
+        if (bytes > capacity) {
+            raw.reset(new uint8_t[bytes + 64]);
+            capacity = bytes;
+            ptr = reinterpret_cast<uint8_t*>(
+                (reinterpret_cast<uintptr_t>(raw.get()) + 63) & ~uintptr_t{63});
+        }
+        return ptr;
+    }
+};
+
+// 64B-aligned allocator for plan lookup vectors (unaligned loads of
+// _mm512_load_ps/_mm512_load_si512 require the 64-byte alignment).
+template <typename T, size_t Alignment = 64>
+struct AlignedAllocator {
+    using value_type = T;
+    static_assert(Alignment >= alignof(T));
+    AlignedAllocator() = default;
+    template <typename U> struct rebind { using other = AlignedAllocator<U, Alignment>; };
+    template <typename U> AlignedAllocator(const AlignedAllocator<U, Alignment>&) {}
+    T* allocate(std::size_t n) {
+        return static_cast<T*>(::operator new[](n * sizeof(T), std::align_val_t{Alignment}));
+    }
+    void deallocate(T* ptr, std::size_t) noexcept {
+        ::operator delete[](ptr, std::align_val_t{Alignment});
+    }
+    template <typename U> bool operator==(const AlignedAllocator<U, Alignment>&) const { return true; }
+    template <typename U> bool operator!=(const AlignedAllocator<U, Alignment>&) const { return false; }
+};
+template <typename T>
+using AlignedVec = std::vector<T, AlignedAllocator<T>>;
 
 
 }  // namespace avx512_resize

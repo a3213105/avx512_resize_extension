@@ -198,24 +198,9 @@ static inline int64_t line_stride(int64_t elems4, bool pad) {
     return lines * 16;
 }
 
-static inline int64_t round_up(int64_t v, int64_t m) { return (v + m - 1) / m * m; }
-
-// Grow-only, 64B-aligned, uninitialised buffer.
-struct AlignedBuffer {
-    std::unique_ptr<uint8_t[]> raw;
-    size_t capacity = 0;
-    uint8_t* ptr = nullptr;
-    uint8_t* get(size_t bytes) {
-        bytes = round_up(static_cast<int64_t>(bytes), 64);
-        if (bytes > capacity) {
-            raw.reset(new uint8_t[bytes + 64]);
-            capacity = bytes;
-            ptr = reinterpret_cast<uint8_t*>(
-                (reinterpret_cast<uintptr_t>(raw.get()) + 63) & ~uintptr_t{63});
-        }
-        return ptr;
-    }
-};
+// Grow-only scratch buffers and round_up come from avx512_resize_common.h.
+using avx512_resize::round_up;
+using avx512_resize::AlignedBuffer;
 
 // ---------------------------------------------------------------------------
 // Plan: tables that depend only on geometry + options.

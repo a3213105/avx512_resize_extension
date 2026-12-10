@@ -67,21 +67,7 @@ namespace u8bilinear {
 // ---------------------------------------------------------------------------
 // Utilities
 // ---------------------------------------------------------------------------
-template <typename T, size_t Alignment = 64>
-struct AlignedAllocator {
-    using value_type = T;
-    AlignedAllocator() = default;
-    template <typename U> struct rebind { using other = AlignedAllocator<U, Alignment>; };
-    template <typename U> AlignedAllocator(const AlignedAllocator<U, Alignment>&) {}
-    T* allocate(std::size_t n) {
-        return static_cast<T*>(::operator new[](n * sizeof(T), std::align_val_t{Alignment}));
-    }
-    void deallocate(T* p, std::size_t) noexcept { ::operator delete[](p, std::align_val_t{Alignment}); }
-    template <typename U> bool operator==(const AlignedAllocator<U, Alignment>&) const { return true; }
-    template <typename U> bool operator!=(const AlignedAllocator<U, Alignment>&) const { return false; }
-};
-template <typename T>
-using AlignedVec = std::vector<T, AlignedAllocator<T>>;
+using avx512_resize::AlignedVec;   // 64B-aligned plan lookup vectors
 
 // Parallelise only when the call has enough output bytes to amortise the
 // OpenMP fork/join (tunable from Python).
