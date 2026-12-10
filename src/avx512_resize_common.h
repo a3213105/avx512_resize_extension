@@ -6,6 +6,10 @@
 #include <cstring>
 #include <optional>
 
+#if __cplusplus >= 202002L
+#include <bit>
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #define AVX512_TARGET __attribute__((target("avx512f,avx512bw,avx512vl,bmi2")))
 #define AVX512_VBMI_TARGET __attribute__((target("avx512f,avx512bw,avx512vl,avx512vbmi,bmi2")))
@@ -148,5 +152,18 @@ AVX512_TARGET inline void store_u8x64_masked(
     const __mmask64 mask = _bzhi_u64(~uint64_t{0}, static_cast<unsigned>(count));
     _mm512_mask_storeu_epi8(output, mask, pack_u8x64(a, b, c, d));
 }
+
+AVX512_TARGET inline uint64_t double_to_bits(double value) {
+#if defined(__cpp_lib_bit_cast) && __cpp_lib_bit_cast >= 201806L
+    return std::bit_cast<uint64_t>(value);
+#else
+    uint64_t bits;
+    static_assert(sizeof(bits) == sizeof(value),
+                  "double must be 64 bits");
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+#endif
+}
+
 
 }  // namespace avx512_resize
