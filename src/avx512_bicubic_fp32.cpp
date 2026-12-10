@@ -77,7 +77,16 @@ struct Options {
     int dmr_prefetchrst2 = 0;
     int dmr_movrs = 0;
 };
-static Options g_opt;
+// Global config: stored atomically as a whole so a concurrent set_option /
+// auto-configure can never be observed half-applied. Readers take one
+// consistent snapshot per call (called once per resize, not per row).
+static std::atomic<Options> g_opt{Options{}};
+static Options opt_snapshot() {
+    return g_opt.load(std::memory_order_relaxed);
+}
+static void opt_store(const Options& o) {
+    g_opt.store(o, std::memory_order_relaxed);
+}
 #ifndef DMR_ENABLE_MOVRS_ASM
 #define DMR_ENABLE_MOVRS_ASM 0
 #endif
@@ -201,6 +210,7 @@ static inline int64_t line_stride(int64_t elems4, bool pad) {
 // Grow-only scratch buffers and round_up come from avx512_resize_common.h.
 using avx512_resize::round_up;
 using avx512_resize::AlignedBuffer;
+using avx512_resize::AlignedVec;
 
 // ---------------------------------------------------------------------------
 // Plan: tables that depend only on geometry + options.
@@ -224,21 +234,21 @@ struct Plan {
     std::vector<std::array<int64_t, 4>> y_coords;
     int64_t tile_px = 0;         // pixels per column tile (multiple of px_block)
     int64_t ring_stride = 0;     // floats per ring row
-    std::unique_ptr<uint8_t[]> storage;
+    avx512_resize::AlignedBuffer storage;   // 64B-aligned plan table arena
     // FP32 NHWC fast paths
     int fast = 0;                        // 0 generic gather, else C
     int64_t pxs = 0;                     // per-tap stride of px_off
-    std::vector<int32_t> px_off;         // [4][pxs] source pixel index per tap
+    AlignedVec<int32_t> px_off;          // [4][pxs] source pixel index per tap
     std::vector<uint8_t> c4_contig;      // [groups of 4 px] taps x-1..x+2 contiguous for all 4
     std::vector<uint8_t> c2_contig;      // [groups of 8 px] same check for C=2
-    std::vector<int32_t> c3_idx;         // [chunks][4][16] index relative to window start
+    AlignedVec<int32_t> c3_idx;          // [chunks][4][16] index relative to window start
     std::vector<int32_t> c3_start;       // [chunks]
     std::vector<uint16_t> c3_mask0, c3_mask1, c3_mask2;
     std::vector<uint8_t> c3_mode;        // 0 gather, 1/2/3 = number of 16-float windows
 };
 
 static std::shared_ptr<const Plan> build_plan(
-    const std::array<int64_t, 11>& key, int64_t channels, bool channels_last,
+    const std::array<int64_t, 11>& key, const Options& opt, int64_t channels, bool channels_last,
     int64_t height_in, int64_t width_in, int64_t height_out, int64_t width_out,
     bool align_corners) {
     auto plan = std::make_shared<Plan>();
@@ -248,8 +258,8 @@ static std::shared_ptr<const Plan> build_plan(
     p.width_in = width_in;
     p.width_out = width_out;
     p.row_work = width_out * p.ce;
-    const bool vbmi = g_opt.vbmi != 0 && avx512_resize::has_avx512vbmi();
-    const bool pad = g_opt.pad_lines != 0;
+    const bool vbmi = opt.vbmi != 0 && avx512_resize::has_avx512vbmi();
+    const bool pad = opt.pad_lines != 0;
 
     switch (p.ce) {
         case 1: p.path = HPath::Rgba; break;
@@ -282,9 +292,9 @@ static std::shared_ptr<const Plan> build_plan(
     const bool need_shifts = p.path == HPath::SingleChannel;
 
     const size_t n4 = static_cast<size_t>(4 * p.ws + 4 * p.os + (need_shifts ? 4 * p.ws : 0));
-    p.storage.reset(new uint8_t[n4 * 4 + 64]);
-    const uintptr_t base = (reinterpret_cast<uintptr_t>(p.storage.get()) + 63) & ~uintptr_t{63};
-    p.weights = reinterpret_cast<float*>(base);
+    p.storage.get(n4 * 4 + 64);   // 64B-aligned arena
+    float* weights_base = reinterpret_cast<float*>(p.storage.ptr);
+    p.weights = weights_base;
     p.offsets = reinterpret_cast<int32_t*>(p.weights + 4 * p.ws);
     p.shifts = need_shifts ? p.offsets + 4 * p.os : nullptr;
 
@@ -308,9 +318,19 @@ static std::shared_ptr<const Plan> build_plan(
         }
     }
     // FP32 NHWC fast-path tables.
-    if (channels_last && g_opt.nhwc_fast != 0 && p.ce >= 2 && p.ce <= 4) {
+    if (channels_last && opt.nhwc_fast != 0 && p.ce >= 2 && p.ce <= 4) {
         p.fast = static_cast<int>(p.ce);
         p.pxs = padded_px;
+        // px_off uses clamped output coords (vx = min(x, width_out - 1)), so
+        // every load in bc_c4 / bc_c2 stays inside the row:
+        //   - the wide contiguous branches (C=4 one 64B load, C=2 one 32B
+        //     load per pixel) are only taken when the 4 taps run x-1..x+2
+        //     WITHOUT clamping, so the widest load, taken at tap x-1, ends
+        //     exactly at pixel x+2 <= width_in - 1 = the row end;
+        //   - as soon as any tap is clamped, the contig table flips that
+        //     group to the 128-bit / qword-gather paths, whose accesses are
+        //     single-pixel sized and also end at the row end.
+        // The last row of the tensor is therefore never overread.
         p.px_off.assign(static_cast<size_t>(4 * p.pxs), 0);
         for (int64_t x = 0; x < p.pxs; ++x) {
             const int64_t vx = std::min(x, width_out - 1);
@@ -328,8 +348,17 @@ static std::shared_ptr<const Plan> build_plan(
             p.c2_contig.assign(static_cast<size_t>(p.pxs / 8), 0);
             for (int64_t g = 0; g < p.pxs / 8; ++g) p.c2_contig[g] = contiguous(g * 8, 8);
         }
-        if (p.ce == 4) {
-            p.c4_contig.assign(static_cast<size_t>(p.pxs / 4), 0);
+    // px_off uses clamped output coords (vx = min(x, width_out - 1)), so every
+    // load here stays inside the row:
+    //   - contiguous branches (C=4 64B / C=2 32B loads) are only taken when the
+    //     4 taps run x-1..x+2 WITHOUT clamping, so the widest load from tap
+    //     x-1 ends exactly at pixel x+2 <= width_in - 1 = the row end;
+    //   - once any tap is clamped, the tables flip to the 128-bit / gather
+    //     paths, whose accesses are single-pixel sized and also end at the row
+    //     end (o * C * sizeof(float) + C * sizeof(float) <= row bytes).
+    // The last row of the tensor is therefore never overread.
+    if (p.ce == 4) {
+        p.c4_contig.assign(static_cast<size_t>(p.pxs / 4), 0);
             for (int64_t g = 0; g < p.pxs / 4; ++g) {
                 bool ok = true;
                 for (int j = 0; j < 4; ++j) {
@@ -377,8 +406,8 @@ static std::shared_ptr<const Plan> build_plan(
     // Column tiles: multiple of 64 pixels (so each tile's output starts on a 64B
     // boundary relative to the row start, and is a multiple of every px_block).
     int64_t tile = width_out;
-    if (g_opt.tile_pixels > 0) {
-        tile = std::max<int64_t>(64, g_opt.tile_pixels / 64 * 64);
+    if (opt.tile_pixels > 0) {
+        tile = std::max<int64_t>(64, opt.tile_pixels / 64 * 64);
         tile = std::min<int64_t>(tile, width_out);
     }
     p.tile_px = tile;
@@ -389,11 +418,12 @@ static std::shared_ptr<const Plan> build_plan(
 static std::shared_ptr<const Plan> get_plan(
     int64_t channels, bool channels_last, int64_t height_in, int64_t width_in,
     int64_t height_out, int64_t width_out, bool align_corners) {
+    const Options opt = opt_snapshot();   // one consistent snapshot per call
     const std::array<int64_t, 11> key = {
         channels, channels_last, height_in, width_in, height_out, width_out, align_corners,
-        g_opt.vbmi, g_opt.pad_lines, g_opt.tile_pixels, g_opt.nhwc_fast};
-    if (g_opt.plan_cache == 0) {
-        return build_plan(key, channels, channels_last, height_in, width_in,
+        opt.vbmi, opt.pad_lines, opt.tile_pixels, opt.nhwc_fast};
+    if (opt.plan_cache == 0) {
+        return build_plan(key, opt, channels, channels_last, height_in, width_in,
                           height_out, width_out, align_corners);
     }
     static std::mutex mu;
@@ -409,7 +439,7 @@ static std::shared_ptr<const Plan> get_plan(
             }
         }
     }
-    auto plan = build_plan(key, channels, channels_last, height_in, width_in,
+    auto plan = build_plan(key, opt, channels, channels_last, height_in, width_in,
                            height_out, width_out, align_corners);
     std::lock_guard<std::mutex> lock(mu);
     mru.insert(mru.begin(), plan);
@@ -698,7 +728,7 @@ AVX512_TARGET static void bc_c3(const float* src, const Plan& p, float* dst, int
                 w0 = _mm512_maskz_loadu_ps(p.c3_mask0[g], w);
             if (mode == 1) {
                 for (int tap = 0; tap < 4; ++tap)
-                    v[tap] = _mm512_permutexvar_ps(_mm512_loadu_si512(idx + tap * 16), w0);
+                    v[tap] = _mm512_permutexvar_ps(_mm512_load_si512(idx + tap * 16), w0);
             } else if (mode == 2) {
                 __m512 w1;
 #if DMR_VECTOR_MOVRS_COMPILER
@@ -707,7 +737,7 @@ AVX512_TARGET static void bc_c3(const float* src, const Plan& p, float* dst, int
 #endif
                     w1 = _mm512_maskz_loadu_ps(p.c3_mask1[g], w + 16);
                 for (int tap = 0; tap < 4; ++tap)
-                    v[tap] = _mm512_permutex2var_ps(w0, _mm512_loadu_si512(idx + tap * 16), w1);
+                    v[tap] = _mm512_permutex2var_ps(w0, _mm512_load_si512(idx + tap * 16), w1);
             } else {   // three windows: indices 32..47 come from w2
                 __m512 w1;
 #if DMR_VECTOR_MOVRS_COMPILER
@@ -723,7 +753,7 @@ AVX512_TARGET static void bc_c3(const float* src, const Plan& p, float* dst, int
                     w2 = _mm512_maskz_loadu_ps(p.c3_mask2[g], w + 32);
                 const __m512i k32 = _mm512_set1_epi32(32);
                 for (int tap = 0; tap < 4; ++tap) {
-                    const __m512i ix = _mm512_loadu_si512(idx + tap * 16);
+                    const __m512i ix = _mm512_load_si512(idx + tap * 16);
                     v[tap] = _mm512_mask_permutexvar_ps(_mm512_permutex2var_ps(w0, ix, w1),
                                                         _mm512_cmpge_epi32_mask(ix, k32), ix, w2);
                 }
@@ -800,7 +830,8 @@ static void bicubic_resize_driver_base(
     const std::shared_ptr<const Plan> plan_ptr = get_plan(
         channels, channels_last, height_in, width_in, height_out, width_out, align_corners);
     const Plan& p = *plan_ptr;
-    const bool pack64 = g_opt.pack64 != 0;
+    const Options opt = opt_snapshot();   // driver-only knobs, one snapshot per call
+    const bool pack64 = opt.pack64 != 0;
 
     const int64_t planes = channels_last ? 1 : channels;
     const int64_t row_count = batches * planes * height_out;
@@ -811,10 +842,10 @@ static void bicubic_resize_driver_base(
     int threads = 1;
 #ifdef _OPENMP
     threads = omp_get_max_threads();
-    if (g_opt.min_work_per_thread > 0) {
+    if (opt.min_work_per_thread > 0) {
         const int64_t work = row_count * p.row_work;
         threads = static_cast<int>(std::max<int64_t>(
-            1, std::min<int64_t>(threads, work / g_opt.min_work_per_thread)));
+            1, std::min<int64_t>(threads, work / opt.min_work_per_thread)));
     }
     threads = static_cast<int>(std::min<int64_t>(threads, row_count));
 #endif
@@ -884,7 +915,8 @@ DMR_APX_ATTR static void bicubic_resize_driver_apx(
     const std::shared_ptr<const Plan> plan_ptr = get_plan(
         channels, channels_last, height_in, width_in, height_out, width_out, align_corners);
     const Plan& p = *plan_ptr;
-    const bool pack64 = g_opt.pack64 != 0;
+    const Options opt = opt_snapshot();   // driver-only knobs, one snapshot per call
+    const bool pack64 = opt.pack64 != 0;
 
     const int64_t planes = channels_last ? 1 : channels;
     const int64_t row_count = batches * planes * height_out;
@@ -895,10 +927,10 @@ DMR_APX_ATTR static void bicubic_resize_driver_apx(
     int threads = 1;
 #ifdef _OPENMP
     threads = omp_get_max_threads();
-    if (g_opt.min_work_per_thread > 0) {
+    if (opt.min_work_per_thread > 0) {
         const int64_t work = row_count * p.row_work;
         threads = static_cast<int>(std::max<int64_t>(
-            1, std::min<int64_t>(threads, work / g_opt.min_work_per_thread)));
+            1, std::min<int64_t>(threads, work / opt.min_work_per_thread)));
     }
     threads = static_cast<int>(std::min<int64_t>(threads, row_count));
 #endif
@@ -964,10 +996,11 @@ DMR_APX_ATTR static void bicubic_resize_driver_apx(
       int64_t height_in, int64_t width_in,
       int64_t height_out, int64_t width_out,
       bool channels_last, bool align_corners) {
-      const bool prefetchrst2 = g_opt.dmr_prefetchrst2 != 0 && DMR_ENABLE_MOVRS_ASM && dmr_has_movrs();
-      const bool movrs = g_opt.dmr_movrs != 0 && DMR_VECTOR_MOVRS_COMPILER && dmr_has_vector_movrs();
+      const Options opt = opt_snapshot();
+      const bool prefetchrst2 = opt.dmr_prefetchrst2 != 0 && DMR_ENABLE_MOVRS_ASM && dmr_has_movrs();
+      const bool movrs = opt.dmr_movrs != 0 && DMR_VECTOR_MOVRS_COMPILER && dmr_has_vector_movrs();
 #if DMR_APX_COMPILER
-      if (g_opt.dmr_apx != 0 && dmr_has_apx()) {
+      if (opt.dmr_apx != 0 && dmr_has_apx()) {
           bicubic_resize_driver_apx(input_data, output_data, batches, channels,
               height_in, width_in, height_out, width_out, channels_last, align_corners, prefetchrst2, movrs);
           return;
@@ -978,21 +1011,23 @@ DMR_APX_ATTR static void bicubic_resize_driver_apx(
   }
 // name -> option, for Python-side ablation. Returns false for unknown names.
 bool set_option(const std::string& name, int value) {
-    if (name == "vbmi") g_opt.vbmi = value;
-    else if (name == "pack64") g_opt.pack64 = value;
-    else if (name == "pad_lines") g_opt.pad_lines = value;
-    else if (name == "plan_cache") g_opt.plan_cache = value;
-    else if (name == "tile_pixels") g_opt.tile_pixels = value;
-    else if (name == "min_work_per_thread") g_opt.min_work_per_thread = value;
-    else if (name == "nhwc_fast") g_opt.nhwc_fast = value;
-    else if (name == "dmr_apx") g_opt.dmr_apx = value;
-    else if (name == "dmr_prefetchrst2") g_opt.dmr_prefetchrst2 = value;
-    else if (name == "dmr_movrs") g_opt.dmr_movrs = value;
+    Options o = opt_snapshot();
+    if (name == "vbmi") o.vbmi = value;
+    else if (name == "pack64") o.pack64 = value;
+    else if (name == "pad_lines") o.pad_lines = value;
+    else if (name == "plan_cache") o.plan_cache = value;
+    else if (name == "tile_pixels") o.tile_pixels = value;
+    else if (name == "min_work_per_thread") o.min_work_per_thread = value;
+    else if (name == "nhwc_fast") o.nhwc_fast = value;
+    else if (name == "dmr_apx") o.dmr_apx = value;
+    else if (name == "dmr_prefetchrst2") o.dmr_prefetchrst2 = value;
+    else if (name == "dmr_movrs") o.dmr_movrs = value;
 
     else if (name == "auto_config") {
         g_auto_config_enabled.store(value != 0, std::memory_order_relaxed);
     }
     else return false;
+    opt_store(o);
     return true;
 }
 
@@ -1011,13 +1046,11 @@ static void auto_configure_bicubic_optimization(
     bool is_channels_last) {
     const auto cfg = avx512_resize::auto_configure_bicubic_f32(
         batch_size, h_in, w_in, h_out, w_out, is_channels_last);
-    bicubic::g_opt.vbmi = cfg.vbmi;
-    bicubic::g_opt.pack64 = cfg.pack64;
-    bicubic::g_opt.pad_lines = cfg.pad_lines;
-    bicubic::g_opt.plan_cache = cfg.plan_cache;
-    bicubic::g_opt.tile_pixels = cfg.tile_pixels;
-    bicubic::g_opt.min_work_per_thread = cfg.min_work_per_thread;
-    bicubic::g_opt.nhwc_fast = cfg.nhwc_fast;
+    bicubic::Options o = bicubic::opt_snapshot();
+    o.vbmi = cfg.vbmi; o.pack64 = cfg.pack64; o.pad_lines = cfg.pad_lines;
+    o.plan_cache = cfg.plan_cache; o.tile_pixels = cfg.tile_pixels;
+    o.min_work_per_thread = cfg.min_work_per_thread; o.nhwc_fast = cfg.nhwc_fast;
+    bicubic::opt_store(o);
 }
 
 torch::Tensor avx512_bicubic_resize(

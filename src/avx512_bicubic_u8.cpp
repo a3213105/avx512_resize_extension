@@ -98,7 +98,16 @@ struct Options {
     int plan_cache = -1;              // reuse tables across calls
     int min_work_per_thread = 32768;  // output bytes per thread; 0 = all threads
 };
-static Options g_opt;
+// Global config: stored atomically as a whole so a concurrent set_option /
+// auto-configure can never be observed half-applied. Readers take one
+// consistent snapshot per call (called once per resize, not per row).
+static std::atomic<Options> g_opt{Options{}};
+static Options opt_snapshot() {
+    return g_opt.load(std::memory_order_relaxed);
+}
+static void opt_store(const Options& o) {
+    g_opt.store(o, std::memory_order_relaxed);
+}
 
 // ---------------------------------------------------------------------------
 // Weights: exact model of torch's uint8 (antialias=False) bicubic tables.
@@ -214,7 +223,7 @@ struct Plan {
     int32_t* p_w = nullptr;      // Pixel: per 16-px block 4 vectors: lo01, hi01, lo23, hi23
     int32_t* w_off = nullptr;    // Window: [P] byte offset of the 4-pixel window (xmin * C)
     int32_t* w_w = nullptr;      // Window: per 16-px block 8 vectors: W01_k, W23_k (k = 0..3)
-    std::unique_ptr<uint8_t[]> storage;
+    avx512_resize::AlignedBuffer storage;   // 64B-aligned plan table arena
 
     // Vertical
     bool need_v = false;
@@ -583,18 +592,16 @@ static void auto_configure_u8_bicubic(
     int64_t h_out, int64_t w_out, bool channels_last) {
     const auto cfg = avx512_resize::auto_configure_bicubic_u8(
         batch, h_in, w_in, h_out, w_out, channels_last);
-    g_opt.vbmi = cfg.vbmi;
-    g_opt.vnni = cfg.vnni;
-    g_opt.window = cfg.window;
-    g_opt.permute = cfg.permute;
-    g_opt.permute_split = cfg.permute_split;
-    g_opt.two_phase = cfg.two_phase;
-    g_opt.plan_cache = cfg.plan_cache;
-    g_opt.min_work_per_thread = cfg.min_work_per_thread;
+    Options o = opt_snapshot();
+    o.vbmi = cfg.vbmi; o.vnni = cfg.vnni; o.window = cfg.window;
+    o.permute = cfg.permute; o.permute_split = cfg.permute_split;
+    o.two_phase = cfg.two_phase; o.plan_cache = cfg.plan_cache;
+    o.min_work_per_thread = cfg.min_work_per_thread;
+    opt_store(o);
 }
 
 static std::shared_ptr<const Plan> build_plan(
-    const std::array<int64_t, 13>& key, int64_t channels, bool channels_last,
+    const std::array<int64_t, 13>& key, const Options& opt, int64_t channels, bool channels_last,
     int64_t height_in, int64_t width_in, int64_t height_out, int64_t width_out,
     bool align_corners) {
     auto plan = std::make_shared<Plan>();
@@ -607,8 +614,8 @@ static std::shared_ptr<const Plan> build_plan(
     p.height_out = height_out;
     p.in_row = width_in * p.ce;
     p.out_row = width_out * p.ce;
-    p.vbmi = g_opt.vbmi != 0 && avx512_resize::has_avx512vbmi();
-    p.vnni = g_opt.vnni != 0 && avx512_resize::has_avx512vnni();
+    p.vbmi = opt.vbmi != 0 && avx512_resize::has_avx512vbmi();
+    p.vnni = opt.vnni != 0 && avx512_resize::has_avx512vnni();
     if (p.vbmi && p.vnni) { p.horizontal = k_vbmi_vnni::horizontal; p.vertical = k_vbmi_vnni::vertical; }
     else if (p.vbmi) { p.horizontal = k_vbmi::horizontal; p.vertical = k_vbmi::vertical; }
     else if (p.vnni) { p.horizontal = k_vnni::horizontal; p.vertical = k_vnni::vertical; }
@@ -617,16 +624,15 @@ static std::shared_ptr<const Plan> build_plan(
     if (width_in != width_out) {
         const AxisTable ax = build_axis(width_in, width_out, align_corners);
         p.hprec = ax.precision;
-        p.hpath = p.ce == 1 ? HPath::Single : (g_opt.window != 0 ? HPath::Window : HPath::Pixel);
+        p.hpath = p.ce == 1 ? HPath::Single : (opt.window != 0 ? HPath::Window : HPath::Pixel);
         p.padded_px = round_up(width_out, p.hpath == HPath::Single ? 64 : 16);
         const int64_t P = p.padded_px;
         // int32 slots: Single 3P + P (perm bytes) + P/8; Window P + 8P; Pixel 4P + 4P
         const size_t n32 = p.hpath == HPath::Single ? static_cast<size_t>(4 * P + P / 8 + 16)
                          : p.hpath == HPath::Window ? static_cast<size_t>(9 * P)
                                                    : static_cast<size_t>(8 * P);
-        p.storage.reset(new uint8_t[n32 * 4 + 128]);
-        int32_t* base = reinterpret_cast<int32_t*>(
-            (reinterpret_cast<uintptr_t>(p.storage.get()) + 63) & ~uintptr_t{63});
+        p.storage.get(n32 * 4 + 128);   // 64B-aligned arena
+        int32_t* base = reinterpret_cast<int32_t*>(p.storage.ptr);
         p.max_read_end = 0;
         if (p.hpath == HPath::Single) {
             p.h_idx = base;
@@ -645,7 +651,7 @@ static std::shared_ptr<const Plan> build_plan(
             // Permute modes. xmin is non-decreasing in x, so a group's span is
             // h_idx[last] + 4 - h_idx[first].
             p.h_mode = HMode::Gather;
-            if (p.vbmi && g_opt.permute != 0) {
+            if (p.vbmi && opt.permute != 0) {
                 auto fits = [&](int64_t group) {
                     for (int64_t b = 0; b < P; b += group) {
                         if (p.h_idx[b + group - 1] + 4 - p.h_idx[b] > 128) return false;
@@ -653,7 +659,7 @@ static std::shared_ptr<const Plan> build_plan(
                     return true;
                 };
                 if (fits(16)) p.h_mode = HMode::Perm16;
-                else if (g_opt.permute_split != 0 && fits(8)) p.h_mode = HMode::Perm8;
+                else if (opt.permute_split != 0 && fits(8)) p.h_mode = HMode::Perm8;
             }
             if (p.h_mode != HMode::Gather) {
                 const int64_t group = p.h_mode == HMode::Perm16 ? 16 : 8;
@@ -745,12 +751,13 @@ static std::shared_ptr<const Plan> build_plan(
 static std::shared_ptr<const Plan> get_plan(
     int64_t channels, bool channels_last, int64_t height_in, int64_t width_in,
     int64_t height_out, int64_t width_out, bool align_corners) {
+    const Options opt = opt_snapshot();   // one consistent snapshot per call
     const std::array<int64_t, 13> key = {
         channels, channels_last, height_in, width_in, height_out, width_out, align_corners,
-        g_opt.vbmi != 0, g_opt.vnni != 0, g_opt.window != 0, g_opt.permute != 0,
-        g_opt.permute_split != 0, 0};
-    if (g_opt.plan_cache == 0) {
-        return build_plan(key, channels, channels_last, height_in, width_in,
+        opt.vbmi != 0, opt.vnni != 0, opt.window != 0, opt.permute != 0,
+        opt.permute_split != 0, 0};
+    if (opt.plan_cache == 0) {
+        return build_plan(key, opt, channels, channels_last, height_in, width_in,
                           height_out, width_out, align_corners);
     }
     static std::mutex mu;
@@ -766,7 +773,7 @@ static std::shared_ptr<const Plan> get_plan(
             }
         }
     }
-    auto plan = build_plan(key, channels, channels_last, height_in, width_in,
+    auto plan = build_plan(key, opt, channels, channels_last, height_in, width_in,
                            height_out, width_out, align_corners);
     std::lock_guard<std::mutex> lock(mu);
     mru.insert(mru.begin(), plan);
@@ -834,17 +841,18 @@ void bicubic_resize_u8(
     int threads = 1;
 #ifdef _OPENMP
     threads = omp_get_max_threads();
-    if (g_opt.min_work_per_thread > 0) {
+    const Options opt = opt_snapshot();   // driver-only knobs, one snapshot per call
+    if (opt.min_work_per_thread > 0) {
         threads = static_cast<int>(std::max<int64_t>(
-            1, std::min<int64_t>(threads, rows * p.out_row / g_opt.min_work_per_thread)));
+            1, std::min<int64_t>(threads, rows * p.out_row / opt.min_work_per_thread)));
     }
     threads = static_cast<int>(std::min<int64_t>(threads, rows));
 #endif
 
     // ---- two-phase decision ----
     bool two_phase = false;
-    if (threads > 1 && need_h && p.need_v && g_opt.two_phase != 0) {
-        if (g_opt.two_phase > 0) {
+    if (threads > 1 && need_h && p.need_v && opt.two_phase != 0) {
+        if (opt.two_phase > 0) {
             two_phase = true;
         } else {
             int64_t ring_total = 0;
@@ -942,15 +950,17 @@ bool set_option(const std::string& name, int value) {
     }
     // Any explicit option pin disables the auto-config (tuning harnesses).
     g_auto_config_enabled.store(false, std::memory_order_relaxed);
-    if (name == "vbmi") g_opt.vbmi = value;
-    else if (name == "vnni") g_opt.vnni = value;
-    else if (name == "window") g_opt.window = value;
-    else if (name == "permute") g_opt.permute = value;
-    else if (name == "permute_split") g_opt.permute_split = value;
-    else if (name == "two_phase") g_opt.two_phase = value;
-    else if (name == "plan_cache") g_opt.plan_cache = value;
-    else if (name == "min_work_per_thread") g_opt.min_work_per_thread = value;
+    Options o = opt_snapshot();
+    if (name == "vbmi") o.vbmi = value;
+    else if (name == "vnni") o.vnni = value;
+    else if (name == "window") o.window = value;
+    else if (name == "permute") o.permute = value;
+    else if (name == "permute_split") o.permute_split = value;
+    else if (name == "two_phase") o.two_phase = value;
+    else if (name == "plan_cache") o.plan_cache = value;
+    else if (name == "min_work_per_thread") o.min_work_per_thread = value;
     else return false;
+    opt_store(o);
     return true;
 }
 

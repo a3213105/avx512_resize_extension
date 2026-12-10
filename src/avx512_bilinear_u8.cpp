@@ -49,7 +49,6 @@
 #include "avx512_auto_config.h"
 #include <array>
 #include <atomic>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -849,7 +848,7 @@ torch::Tensor resize_u8(
     const double sh = avx512_resize::compute_scale(H_in, H_out, align_corners, scales_h);
     const double sw = avx512_resize::compute_scale(W_in, W_out, align_corners, scales_w);
     const PlanKey key{C, H_in, W_in, H_out, W_out,
-                      std::bit_cast<uint64_t>(sh), std::bit_cast<uint64_t>(sw),
+                      avx512_resize::double_to_bits(sh), avx512_resize::double_to_bits(sw),
                       static_cast<uint8_t>(channels_last), static_cast<uint8_t>(align_corners)};
     const auto cfg = avx512_resize::auto_configure_bilinear_u8(
         N, H_in, W_in, H_out, W_out, channels_last);
@@ -870,7 +869,7 @@ pybind11::dict plan_info(
     const double sh = avx512_resize::compute_scale(H_in, H_out, align_corners);
     const double sw = avx512_resize::compute_scale(W_in, W_out, align_corners);
     const PlanKey key{C, H_in, W_in, H_out, W_out,
-                      std::bit_cast<uint64_t>(sh), std::bit_cast<uint64_t>(sw),
+                      avx512_resize::double_to_bits(sh), avx512_resize::double_to_bits(sw),
                       static_cast<uint8_t>(channels_last), static_cast<uint8_t>(align_corners)};
     const Plan p = build_plan(key, sh, sw);
     pybind11::dict d;

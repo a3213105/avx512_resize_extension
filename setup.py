@@ -73,7 +73,10 @@ for ext_name, source_file in extensions:
             extra_compile_args={
                 "cxx": CPP_FLAGS + ["-std=c++20"],
             },
-            extra_link_args=["-fopenmp"],
+            # -latomic: the bicubic kernels' std::atomic<Options> config
+            # snapshot is wider than a lock-free word on x86-64 and resolves
+            # to __atomic_* libatomic calls.
+            extra_link_args=["-fopenmp", "-latomic"],
             define_macros=[
                 ("TORCH_EXTENSION_NAME", ext_name),
                 ("PYTORCH_VERSION_MAJOR", str(torch.__version__.split(".")[0])),

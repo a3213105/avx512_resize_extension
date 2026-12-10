@@ -29,7 +29,6 @@
 #include "avx512_auto_config.h"
 #include <array>
 #include <atomic>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
