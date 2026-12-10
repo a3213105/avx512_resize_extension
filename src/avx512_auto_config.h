@@ -124,10 +124,19 @@ inline BilinearU8Config auto_configure_bilinear_u8(
 // ---------------------------------------------------------------------------
 // bicubic_u8 (_C_bicubic_u8)
 //   ISA / access paths stay "auto" (-1) so the CPUID-based gating picks the
-//   fastest variant. min_work_per_thread is the primary geometry + threading
-//   knob (sweep: mwpt=0 wins 22/34 at 8T, but medium sizes at 2-4T prefer a
-//   threshold); two_phase: strong downscale -> per-thread ring (0), upscale ->
-//   global two-phase (1).
+//   fastest variant. Geometry-coupled knobs below:
+//     min_work_per_thread : primary threading knob (sweep: mwpt=0 wins 22/34
+//                           at 8T, but medium sizes at 2-4T prefer a threshold).
+//     two_phase           : strong downscale -> per-thread ring (0). Upscales
+//                           are NOT pinned to the global table any more — the
+//                           recalibrated A/B showed the per-thread ring wins
+//                           there too unless the global table is very large,
+//                           which the driver's cost model detects at runtime
+//                           (P0 batch 2). So: only strong downscales pin 0,
+//                           everything else stays -1 (runtime decides).
+//     compact_two_phase   : compact ring buffer for two-phase (P0 batch 1);
+//                           driver decides at runtime, stays -1 unless the
+//                           geometry pins two_phase = 0.
 // ---------------------------------------------------------------------------
 struct BicubicU8Config {
     int vbmi = -1;
@@ -136,6 +145,7 @@ struct BicubicU8Config {
     int permute = -1;
     int permute_split = -1;
     int two_phase = -1;
+    int compact_two_phase = -1;
     int plan_cache = -1;
     int min_work_per_thread = 32768;
 };
@@ -176,8 +186,12 @@ inline BicubicU8Config auto_configure_bicubic_u8(
 //   The sweep shows opt_flag=3 wins for every size/threads/layout, and the
 //   FP32 NHWC fast lookups (rgb_path != legacy) win for every NHWC geometry —
 //   so the config is constant.
-//   min_work_per_thread caps the fork width (plan item: Work-aware OpenMP
-//   Scheduling); -1 keeps the legacy uncapped fork for the row_count > 8 case.
+//   Later knobs (P0 batches 2-3), not geometry-coupled through this config:
+//     fusion             : H/V row fusion (bit-identical); kernel runtime
+//                          decides with the v_shared < 0.10 threshold when
+//                          left at -1 (auto).
+//     min_work_per_thread: caps the fork width; -1 keeps the legacy uncapped
+//                          fork, 0 caps by rows only, >0 bytes per thread.
 // ---------------------------------------------------------------------------
 struct BilinearF32Config {
     int opt_flag = 3;
@@ -207,8 +221,9 @@ inline BilinearF32Config auto_configure_bilinear_f32(
 // ---------------------------------------------------------------------------
 // bicubic_f32 (_C_bicubic_f32)
 //   Moved here from bicubic::auto_configure_bicubic_optimization in
-//   avx512_bicubic_fp32.cpp. dmr_* / isa options unrelated to geometry stay
-//   at -1 (kernel-side runtime decision).
+//   avx512_bicubic_fp32.cpp. Options handled at kernel runtime, not here:
+//   dmr_* / isa stay -1 (CPUID gating); c3_split stays 0 (off — the P0 batch
+//   1 A/B measured it neutral); nhwc_fast is the VBMI-aware runtime decision.
 // ---------------------------------------------------------------------------
 struct BicubicF32Config {
     int vbmi = 1;

@@ -4,16 +4,21 @@ Find the optimal AVX-512 resize configuration for all four kernels.
 
 u8 torch-exact family (fixed-point; bit-identical to torch's uint8 path,
 all options are pure perf switches):
-    * bilinear_u8 (_C_bilinear_u8): opt_flag (V16 | H16) + min_parallel_bytes
+    * bilinear_u8 (_C_bilinear_u8): opt_flag (V16 | H16), min_parallel_bytes,
+                                   min_work_per_thread (fork-width cap)
     * bicubic_u8  (_C_bicubic_u8):  vbmi | vnni | window | permute |
-                                   permute_split | two_phase | plan_cache |
+                                   permute_split | two_phase |
+                                   compact_two_phase | plan_cache |
                                    min_work_per_thread
 
 f32 family (float32 in/out, ~ULP vs torch's float path):
     * bilinear_f32 (_C_bilinear_f32): opt_flag (V16 | H16) + rgb_path
-                                     (cached | cached_nosplit | legacy)
+                                     (cached | cached_nosplit | legacy),
+                                     fusion (H/V row blending),
+                                     min_work_per_thread (fork-width cap)
     * bicubic_f32  (_C_bicubic_f32): vbmi | pack64 | pad_lines | plan_cache |
-                                    tile_pixels | min_work_per_thread
+                                    tile_pixels | nhwc_fast |
+                                    min_work_per_thread
 
 The OpenMP pool is fixed by OMP_NUM_THREADS at process start, so
 find_optimal_config.sh launches one subprocess per thread count; this script
@@ -62,18 +67,54 @@ MODULE_OF_MODE = {
 # ---------------------------------------------------------------------------
 BILINEAR_U8_DEFAULT_OPT_FLAG = 3                 # V16 | H16
 BILINEAR_U8_DEFAULT_MIN_PAR = 16384
+BILINEAR_U8_DEFAULT_MWPT = -1                    # legacy uncapped fork
 
-# bicubic_u8 full Cartesian sweep space: every combination is measured.
-# 3*3*3*3*4*3 = 972 combos per (case, threads).
-BICUBIC_U8_VALUES = {
+# bicubic_u8: the knob set is exactly what _C_bicubic_u8.set_option accepts
+# (pack64/pad_lines/tile_pixels are bicubic_f32-only and are rejected here).
+# Swept as single-option rows (each knob at -1/0/1 against the other defaults)
+# plus the one Cartesian that batch 1/2 showed interacts:
+#   two_phase x compact_two_phase x min_work_per_thread = 27 combos.
+BICUBIC_U8_SINGLES = {
     "vbmi": (-1, 0, 1),
-    "pack64": (-1, 0, 1),
-    "pad_lines": (-1, 0, 1),
+    "vnni": (-1, 0, 1),
+    "window": (-1, 0, 1),
+    "permute": (-1, 0, 1),
+    "permute_split": (-1, 0, 1),
     "plan_cache": (-1, 0, 1),
-    "tile_pixels": (0, 64, 128, 256),
+    "min_work_per_thread": (0, 32768, 65536),
+}
+BICUBIC_U8_COMBOS = {
+    "two_phase": (-1, 0, 1),
+    "compact_two_phase": (-1, 0, 1),
     "min_work_per_thread": (0, 32768, 65536),
 }
 BICUBIC_U8_DEFAULTS = {
+    "vbmi": -1,
+    "vnni": -1,
+    "window": -1,
+    "permute": -1,
+    "permute_split": -1,
+    "two_phase": -1,
+    "compact_two_phase": -1,
+    "plan_cache": -1,
+    "min_work_per_thread": 32768,
+}
+
+# bicubic_f32 full Cartesian sweep space (all knobs bit-identical outputs, so
+# every combination is pure perf). c3_split is fixed off by default (P0 batch
+# 1 measured it neutral) and stays out of the default sweep; nhwc_fast covers
+# the VBMI-aware NHWC decision. 2*2*3*3*3*3*3*3 = 2916 combos/(case, threads).
+BICUBIC_F32_VALUES = {
+    "nhwc_fast": (-1, 0),
+    "vbmi": (-1, 1),
+    "pack64": (-1, 0, 1),
+    "pad_lines": (-1, 0, 1),
+    "plan_cache": (-1, 0, 1),
+    "tile_pixels": (0, 64, 128),
+    "min_work_per_thread": (0, 32768, 65536),
+}
+BICUBIC_F32_DEFAULTS = {
+    "nhwc_fast": -1,
     "vbmi": -1,
     "pack64": -1,
     "pad_lines": -1,
@@ -82,21 +123,13 @@ BICUBIC_U8_DEFAULTS = {
     "min_work_per_thread": 32768,
 }
 
-# bicubic_f32 (v0.5.0) full Cartesian sweep space: adds "nhwc_fast" on top of
-# the u8 option set. 2*3*3*3*3*4*3 = 1944 combos per (case, threads).
-BICUBIC_F32_VALUES = {
-    "nhwc_fast": (-1, 0),
-    **BICUBIC_U8_VALUES,
-}
-BICUBIC_F32_DEFAULTS = {
-    "nhwc_fast": -1,
-    **BICUBIC_U8_DEFAULTS,
-}
-
-# bilinear_f32: opt_flag (0..3) x rgb_path (3 paths) = 12 combos.
+# bilinear_f32: opt_flag (0..3) x rgb_path (3 paths) = 12 combos, plus the
+# single-option rows for fusion (-1 auto / 0 / 1) and min_work_per_thread.
 F32_RGB_PATHS = ("cached", "cached_nosplit", "legacy")
 F32_OPT_FLAGS = (0, 1, 2, 3)
 BILINEAR_F32_DEFAULT_OPT_FLAG = 3
+BILINEAR_F32_DEFAULT_FUSION = -1                 # kernel runtime decides
+BILINEAR_F32_DEFAULT_MWPT = -1                   # legacy uncapped fork
 
 # Multi-threading-only knobs (no-op for a single thread: skipped there).
 MT_ONLY = {"min_parallel_bytes", "min_work_per_thread", "two_phase"}
@@ -122,23 +155,30 @@ def bilinear_u8_sweep(multi_thread):
     if multi_thread:
         sweep += [[("min_parallel_bytes", m)]
                   for m in (0, 16384, 65536, 262144)]
+        sweep += [[("min_work_per_thread", m)] for m in (-1, 0, 65536)]
     return sweep
 
 
 def bicubic_u8_sweep(multi_thread):
-    # Full Cartesian over BICUBIC_U8_VALUES: 972 combos per (case, threads).
-    names = list(BICUBIC_U8_VALUES)
-    combos = [list(zip(names, values))
-              for values in itertools.product(*BICUBIC_U8_VALUES.values())]
-    return [("default", None)] + combos
+    # Single-option rows + the two_phase x compact_two_phase x mwpt Cartesian.
+    sweep = [("default", None)]
+    sweep += [[(n, v)] for n, values in BICUBIC_U8_SINGLES.items()
+              for v in values]
+    names = list(BICUBIC_U8_COMBOS)
+    sweep += [list(zip(names, values))
+              for values in itertools.product(*BICUBIC_U8_COMBOS.values())]
+    return sweep
 
 
 def bilinear_f32_sweep(multi_thread):
-    # Full Cartesian: opt_flag (0..3) x rgb_path (3 paths) = 12 combos.
+    # opt_flag (0..3) x rgb_path (3 paths) = 12 combos + fusion/mwpt rows.
     sweep = [("default", None)]
     for f in F32_OPT_FLAGS:
         for p in F32_RGB_PATHS:
             sweep.append([("opt_flag", f), ("rgb_path", p)])
+    sweep += [[("fusion", v)] for v in (-1, 0, 1)]
+    if multi_thread:
+        sweep += [[("min_work_per_thread", m)] for m in (-1, 0, 65536)]
     return sweep
 
 
@@ -189,8 +229,10 @@ def _apply_bilinear_u8(entry):
     opt = dict(entry) if isinstance(entry, list) else {}
     flag = opt.get("opt_flag", BILINEAR_U8_DEFAULT_OPT_FLAG)
     mpb = opt.get("min_parallel_bytes", BILINEAR_U8_DEFAULT_MIN_PAR)
+    mwpt = opt.get("min_work_per_thread", BILINEAR_U8_DEFAULT_MWPT)
     avx.set_u8_bilinear_flags(flag)
     avx.set_u8_bilinear_min_parallel_bytes(mpb)
+    avx._C_bilinear_u8.set_min_work_per_thread(mwpt)
     return {}
 
 
@@ -206,6 +248,10 @@ def _apply_bilinear_f32(entry):
     opt = dict(entry) if isinstance(entry, list) else {}
     flag = opt.get("opt_flag", BILINEAR_F32_DEFAULT_OPT_FLAG)
     avx.set_bilinear_f32_opt_flags(flag)
+    avx.set_bilinear_f32_fusion(
+        opt.get("fusion", BILINEAR_F32_DEFAULT_FUSION))
+    avx.set_bilinear_f32_min_work_per_thread(
+        opt.get("min_work_per_thread", BILINEAR_F32_DEFAULT_MWPT))
     # rgb_path is a per-call argument, returned for the benchmark call.
     return {"rgb_path": opt.get("rgb_path", "cached")}
 

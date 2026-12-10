@@ -703,6 +703,20 @@ def get_bilinear_f32_opt_flags() -> int:
     return _C_bilinear_f32.get_opt_flags() if _C_bilinear_f32 is not None else -1
 
 
+def set_bilinear_f32_fusion(mode: int) -> None:
+    """bilinear_f32 H/V row fusion: -1 auto (v_shared < 0.10 threshold),
+    0 never, 1 always. Outputs bit-identical in all modes."""
+    if _C_bilinear_f32 is not None:
+        _C_bilinear_f32.set_fusion(mode)
+
+
+def set_bilinear_f32_min_work_per_thread(work: int) -> None:
+    """bilinear_f32 OpenMP fork-width cap in bytes per thread:
+    -1 legacy uncapped fork, 0 cap by rows only, >0 work per thread."""
+    if _C_bilinear_f32 is not None:
+        _C_bilinear_f32.set_min_work_per_thread(work)
+
+
 def set_bicubic_f32_option(name: str, value: int) -> bool:
     """bicubic_f32 option: vbmi | pack64 | pad_lines | plan_cache |
     tile_pixels | min_work_per_thread | auto_config."""

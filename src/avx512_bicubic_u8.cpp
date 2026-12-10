@@ -599,6 +599,7 @@ static void auto_configure_u8_bicubic(
     o.vbmi = cfg.vbmi; o.vnni = cfg.vnni; o.window = cfg.window;
     o.permute = cfg.permute; o.permute_split = cfg.permute_split;
     o.two_phase = cfg.two_phase; o.plan_cache = cfg.plan_cache;
+    o.compact_two_phase = cfg.compact_two_phase;
     o.min_work_per_thread = cfg.min_work_per_thread;
     opt_store(o);
 }
