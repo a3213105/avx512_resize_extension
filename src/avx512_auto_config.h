@@ -50,6 +50,16 @@ inline bool is_strong_downscale(int64_t h_in, int64_t w_in,
     return hs < 0.6 || ws < 0.6;
 }
 
+// Whether a geometry is an "obvious upscale" (drives the two_phase choice:
+// upscales benefit from the global two-phase table, downscales from the
+// per-thread ring). Near 1:1 returns false and the runtime decides.
+inline bool is_obvious_upscale(int64_t h_in, int64_t w_in,
+                               int64_t h_out, int64_t w_out) {
+    const double hs = static_cast<double>(h_out) / static_cast<double>(h_in);
+    const double ws = static_cast<double>(w_out) / static_cast<double>(w_in);
+    return hs > 1.4 || ws > 1.4;
+}
+
 // ---------------------------------------------------------------------------
 // bilinear_u8 (_C_bilinear_u8)
 //   opt_flag             : bit0 = 16-bit vertical, bit1 = 16-bit horizontal.
@@ -71,8 +81,13 @@ inline BilinearU8Config auto_configure_bilinear_u8(
     (void)h_in; (void)w_in; (void)is_channels_last;
     BilinearU8Config cfg;
     cfg.opt_flag = 3;
+    // No option of this kernel couples to the scale ratio (the sweep winners
+    // for opt_flag / min_parallel_bytes are scale-independent), so h_in/w_in
+    // vs h_out/w_out are only used through the output size below.
     const int threads = runtime_thread_count();
-    const int64_t out_bytes = static_cast<int64_t>(h_out) * w_out * 3;  // C=3 case
+    // Byte accounting is calibrated for C=3 (the dominant image case);
+    // C=1/4 inputs are bucketed by their C=3-equivalent size.
+    const int64_t out_bytes = static_cast<int64_t>(h_out) * w_out * 3;
     if (batch_size > 1 || out_bytes >= 256 * 1024) {
         cfg.min_parallel_bytes = threads <= 2 ? 0 : 65536;   // large: parallelise early
     } else if (out_bytes >= 64 * 1024) {
@@ -110,12 +125,13 @@ inline BicubicU8Config auto_configure_bicubic_u8(
     const int threads = runtime_thread_count();
     const int64_t max_dim = std::max(h_in, w_in);
 
-    // two_phase from the scale ratio.
-    const double hscale = static_cast<double>(h_out) / static_cast<double>(h_in);
-    const double wscale = static_cast<double>(w_out) / static_cast<double>(w_in);
-    if (hscale < 0.6 || wscale < 0.6) cfg.two_phase = 0;        // strong downscale: ring
-    else if (hscale > 1.4 || wscale > 1.4) cfg.two_phase = 1;   // upscale: two-phase
-    else cfg.two_phase = -1;                                    // near 1:1: runtime decides
+    // two_phase from the scale ratio (shared helpers above).
+    if (is_strong_downscale(h_in, w_in, h_out, w_out))
+        cfg.two_phase = 0;                                      // ring
+    else if (is_obvious_upscale(h_in, w_in, h_out, w_out))
+        cfg.two_phase = 1;                                      // two-phase
+    else
+        cfg.two_phase = -1;                                     // near 1:1: runtime decides
 
     if (batch_size > 1) {
         cfg.min_work_per_thread = 0;                            // batches always parallel
