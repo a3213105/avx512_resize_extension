@@ -34,6 +34,7 @@ Usage:
 import sys
 import os
 import csv
+import heapq
 import time
 import shutil
 import tempfile
@@ -595,9 +596,17 @@ def main():
     units = [(case, mode) for case in cases for mode in args.modes]
     units.sort(key=lambda cm: sweep_len(cm[1]), reverse=True)
 
+    # LPT bin packing (longest-processing-time first, least-loaded shard):
+    # the docstring/flag promised this; plain i % n round-robin lets the
+    # giant bicubic_f32 units pile onto the same shards (1T 64-shard wave
+    # measured 32.9x max/min vs 24.3x with LPT).
     shards = [[] for _ in range(max(1, args.shard_count))]
-    for i, unit in enumerate(units):
-        shards[i % len(shards)].append(unit)
+    heap = [(0, i) for i in range(len(shards))]
+    for unit in units:
+        w = sweep_len(unit[1])
+        load, i = heapq.heappop(heap)
+        shards[i].append(unit)
+        heapq.heappush(heap, (load + max(w, 1), i))
 
     if args.shard_count > 1:
         my_units = shards[args.shard_index]
