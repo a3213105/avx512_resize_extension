@@ -26,6 +26,7 @@
 #include <torch/extension.h>
 #endif
 #include "avx512_resize_common.h"
+#include "avx512_auto_config.h"
 #include <array>
 #include <atomic>
 #include <bit>
@@ -50,6 +51,14 @@ enum OptFlags : int {
     OPT_ALL = 3,
 };
 std::atomic<int> g_opt_flags{OPT_ALL};
+
+// Per-call auto-configure master switch (rules in avx512_auto_config.h).
+// Any explicit set_opt_flags call (e.g. from the tuning harness) disables it
+// so pinned values are kept.
+std::atomic<bool> g_auto_config_enabled{true};
+void set_auto_config_enabled(bool enabled) {
+    g_auto_config_enabled.store(enabled, std::memory_order_relaxed);
+}
 
 template <typename T, size_t Alignment = 64>
 struct AlignedAllocator {
@@ -124,8 +133,6 @@ struct Fp32NhwcLookup {
     int64_t row_floats = 0;
     AlignedVec<int32_t> c4_off;      // [padded px] float offset of the 8-float window
     AlignedVec<uint16_t> c4_edge;    // [groups of 4 px] element lanes taking left from high half
-    AlignedVec<int32_t> c2_left;     // [padded px] left pixel index
-    AlignedVec<int32_t> c2_right;    // [padded px] right pixel index
     AlignedVec<int32_t> c2_off;      // [padded px] float offset of the 4-float [L R] window
     AlignedVec<uint8_t> c2_edge;     // [groups of 8 px] qword lanes taking left from high half
     AlignedVec<int32_t> c3_idx;      // [chunks][16] left index relative to window start
@@ -169,26 +176,20 @@ Fp32NhwcLookup build_fp32_nhwc_lookup(const BilinearXLookup& lk, int64_t channel
             if (f.c4_off[p] + 8 > f.row_floats) throw std::logic_error("C=4 window exceeds row");
         }
     } else if (channels == 2) {
+        // The entry checks guarantee W_in >= 4 for channels-last C=2, so the
+        // pair-load variant is always available (no gather fallback).
         f.path = 2;
-        f.c2_left.assign(static_cast<size_t>(padded_px), 0);
-        f.c2_right.assign(static_cast<size_t>(padded_px), 0);
+        f.c2_off.assign(static_cast<size_t>(padded_px), 0);
+        f.c2_edge.assign(static_cast<size_t>(padded_px / 8 + 1), 0);
         for (int64_t p = 0; p < padded_px; ++p) {
             const int64_t e = std::min(p * 2, padded_work - 2);
-            f.c2_left[p] = static_cast<int32_t>(left_px(e));
-            f.c2_right[p] = static_cast<int32_t>(right_px(e));
-        }
-        if (width_in >= 2) {   // pair-load variant: no gather at all
-            f.c2_off.assign(static_cast<size_t>(padded_px), 0);
-            f.c2_edge.assign(static_cast<size_t>(padded_px / 8 + 1), 0);
-            for (int64_t p = 0; p < padded_px; ++p) {
-                const int64_t l = f.c2_left[p], r = f.c2_right[p];
-                if (r == l + 1) f.c2_off[p] = static_cast<int32_t>(l * 2);
-                else if (r == l && l >= 1) {
-                    f.c2_off[p] = static_cast<int32_t>((l - 1) * 2);
-                    f.c2_edge[p / 8] = static_cast<uint8_t>(f.c2_edge[p / 8] | (1u << (p % 8)));
-                } else throw std::logic_error("C=2 path: right pixel must be left or left + 1");
-                if (f.c2_off[p] + 4 > f.row_floats) throw std::logic_error("C=2 window exceeds row");
-            }
+            const int64_t l = left_px(e), r = right_px(e);
+            if (r == l + 1) f.c2_off[p] = static_cast<int32_t>(l * 2);
+            else if (r == l && l >= 1) {
+                f.c2_off[p] = static_cast<int32_t>((l - 1) * 2);
+                f.c2_edge[p / 8] = static_cast<uint8_t>(f.c2_edge[p / 8] | (1u << (p % 8)));
+            } else throw std::logic_error("C=2 path: right pixel must be left or left + 1");
+            if (f.c2_off[p] + 4 > f.row_floats) throw std::logic_error("C=2 window exceeds row");
         }
     } else if (channels == 3) {
         f.path = 3;
@@ -277,27 +278,15 @@ AVX512_TARGET static inline __m512d load4x128d(const float* s, const int32_t* o)
 
 AVX512_TARGET static void bl_c2_row(const float* src, float* dst, int64_t n,
                                     const BilinearXLookup& lk, const Fp32NhwcLookup& f) {
-    if (!f.c2_off.empty()) {
-        const __m512i even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-        const __m512i odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
-        for (int64_t i = 0; i < n; i += 16) {
-            const int64_t px = i >> 1;
-            const __m512d a = load4x128d(src, f.c2_off.data() + px);       // [L R] p0..p3
-            const __m512d b = load4x128d(src, f.c2_off.data() + px + 4);   // [L R] p4..p7
-            const __m512d r = _mm512_permutex2var_pd(a, odd, b);
-            const __m512d l = _mm512_mask_blend_pd(f.c2_edge[px >> 3], _mm512_permutex2var_pd(a, even, b), r);
-            bl_store(dst, i, n, bl_lerp(_mm512_castpd_ps(l), _mm512_castpd_ps(r), lk.weight_right.data() + i));
-        }
-        return;
-    }
-    const double* base = reinterpret_cast<const double*>(src);
+    const __m512i even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m512i odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
     for (int64_t i = 0; i < n; i += 16) {
         const int64_t px = i >> 1;
-        const __m256i li = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(f.c2_left.data() + px));
-        const __m256i ri = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(f.c2_right.data() + px));
-        const __m512 left = _mm512_castpd_ps(_mm512_i32gather_pd(li, base, 8));
-        const __m512 right = _mm512_castpd_ps(_mm512_i32gather_pd(ri, base, 8));
-        bl_store(dst, i, n, bl_lerp(left, right, lk.weight_right.data() + i));
+        const __m512d a = load4x128d(src, f.c2_off.data() + px);       // [L R] p0..p3
+        const __m512d b = load4x128d(src, f.c2_off.data() + px + 4);   // [L R] p4..p7
+        const __m512d r = _mm512_permutex2var_pd(a, odd, b);
+        const __m512d l = _mm512_mask_blend_pd(f.c2_edge[px >> 3], _mm512_permutex2var_pd(a, even, b), r);
+        bl_store(dst, i, n, bl_lerp(_mm512_castpd_ps(l), _mm512_castpd_ps(r), lk.weight_right.data() + i));
     }
 }
 
@@ -661,6 +650,13 @@ torch::Tensor avx512_bilinear_resize(
     }
     TORCH_CHECK(W_in * C <= std::numeric_limits<int32_t>::max() - 64,
                 "Input row too wide for 32-bit gather indices");
+    // Auto-configure (rule table in avx512_auto_config.h; constant for this
+    // kernel but kept central). Skipped when the harness pins explicit values.
+    if (g_auto_config_enabled.load(std::memory_order_relaxed)) {
+        const auto cfg = avx512_resize::auto_configure_bilinear_f32(
+            N, H_in, W_in, H_out, W_out, is_channels_last);
+        g_opt_flags.store(cfg.opt_flag, std::memory_order_relaxed);
+    }
     torch::Tensor output;
     if (is_channels_last) {
         output = torch::empty({N, C, H_out, W_out}, input.options(), torch::MemoryFormat::ChannelsLast);
@@ -675,7 +671,7 @@ torch::Tensor avx512_bilinear_resize(
     const float scale_w_f = avx512_resize::torch_scale_f32(W_in, W_out, align_corners, scales_w);
     const ResizeKey key{
         C, H_in, W_in, H_out, W_out,
-        std::bit_cast<uint64_t>(scale_h), std::bit_cast<uint64_t>(scale_w),
+        avx512_resize::double_to_bits(scale_h), avx512_resize::double_to_bits(scale_w),
         static_cast<uint8_t>(is_channels_last), static_cast<uint8_t>(align_corners),
         static_cast<uint8_t>(rgb_path)};
     const std::shared_ptr<const ResizePlan> plan =
@@ -697,7 +693,10 @@ torch::Tensor avx512_bilinear_resize_py(
 
 bool check_avx512bw() { return avx512_resize::has_avx512bw(); }
 
-void set_opt_flags(int flags) { g_opt_flags.store(flags & OPT_ALL, std::memory_order_relaxed); }
+void set_opt_flags(int flags) {
+    g_auto_config_enabled.store(false, std::memory_order_relaxed);
+    g_opt_flags.store(flags & OPT_ALL, std::memory_order_relaxed);
+}
 int get_opt_flags() { return g_opt_flags.load(std::memory_order_relaxed); }
 
 std::string get_version() { return "0.6.0-fp32-nhwc"; }
@@ -727,6 +726,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("set_opt_flags", &set_opt_flags,
           "A/B switches: bit0 = VPERMB widening, bit1 = 64-wide vertical store (default 3)",
           py::arg("flags"));
+    m.def("set_auto_config", &set_auto_config_enabled,
+          "Enable/disable the per-call auto-configure (sweeps disable it)",
+          py::arg("enabled"));
     m.def("get_opt_flags", &get_opt_flags, "Current optimization flags");
     m.def("has_avx512bw", &check_avx512bw, "Check if AVX-512BW is available at runtime");
     m.def("get_version", &get_version, "Get extension version");
@@ -741,7 +743,7 @@ void v8_run(const float* in, float* out, int64_t N, int64_t C, int64_t Hi, int64
     g_opt_flags.store(flags);
     const double sh = avx512_resize::compute_scale(Hi, Ho, ac, std::nullopt);
     const double sw = avx512_resize::compute_scale(Wi, Wo, ac, std::nullopt);
-    const ResizeKey key{C, Hi, Wi, Ho, Wo, std::bit_cast<uint64_t>(sh), std::bit_cast<uint64_t>(sw),
+    const ResizeKey key{C, Hi, Wi, Ho, Wo, avx512_resize::double_to_bits(sh), avx512_resize::double_to_bits(sw),
                         (uint8_t)cl, (uint8_t)ac, (uint8_t)rgb_path};
     auto plan = get_resize_plan(key, Hi, Wi, sh, sw,
         avx512_resize::torch_scale_f32(Hi,Ho,ac), avx512_resize::torch_scale_f32(Wi,Wo,ac));

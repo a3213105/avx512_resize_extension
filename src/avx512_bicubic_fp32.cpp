@@ -43,9 +43,11 @@
 #include <torch/extension.h>
 #endif
 #include "avx512_resize_common.h"
+#include "avx512_auto_config.h"
 
 #include <algorithm>
 #include <array>
+#include <cpuid.h>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -71,8 +73,69 @@ struct Options {
     int tile_pixels = 0;    // column tile width in pixels (multiple of 64); 0 = full row
     int min_work_per_thread = 32768;  // output bytes; 0 = always use all threads
     int nhwc_fast = -1;     // FP32 NHWC C=2/3/4 fast horizontal paths
+    int dmr_apx = 0;
+    int dmr_prefetchrst2 = 0;
+    int dmr_movrs = 0;
 };
 static Options g_opt;
+#ifndef DMR_ENABLE_MOVRS_ASM
+#define DMR_ENABLE_MOVRS_ASM 0
+#endif
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15
+#define DMR_APX_COMPILER 1
+#define DMR_APX_ATTR __attribute__((target("apxf"),noinline))
+#else
+#define DMR_APX_COMPILER 0
+#define DMR_APX_ATTR
+#endif
+static bool dmr_cpuid(unsigned reg, unsigned bit) {
+    unsigned a=0,b=0,c=0,d=0;
+    if (__get_cpuid_max(0,nullptr)<7) return false;
+    __cpuid_count(7,1,a,b,c,d);
+    const unsigned v=reg==0?a:reg==1?b:reg==2?c:d;
+    return ((v>>bit)&1u)!=0;
+}
+static bool dmr_has_movrs() { return dmr_cpuid(0,31); }
+static bool dmr_has_avx10() { return dmr_cpuid(3,19); }
+// VMOVRSD requires MOVRS + AVX10 plus usable 512-bit vector state.
+static bool dmr_has_vector_movrs() {
+    if (!dmr_has_movrs() || !dmr_has_avx10()) return false;
+    unsigned a,b,c,d;
+    __cpuid(1,a,b,c,d);
+    if (!(c & (1u<<27))) return false;
+    unsigned lo,hi;
+    __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
+    return (lo & 0xE6u) == 0xE6u;
+}
+// Clang 23+ supplies MOVRS intrinsics. GCC 13 and older Clang compile
+// the baseline but do not claim to provide an active MOVRS path.
+#if defined(__clang__) && __clang_major__ >= 23
+#define DMR_VECTOR_MOVRS_COMPILER 1
+__attribute__((target("avx10.2,movrs"), noinline))
+static __m512 dmr_maskz_loadrs_ps(__mmask16 mask, const float* ptr) {
+    return _mm512_castsi512_ps(_mm512_maskz_loadrs_epi32(mask, ptr));
+}
+#else
+#define DMR_VECTOR_MOVRS_COMPILER 0
+#endif
+
+static bool dmr_has_apx() {
+    if (!dmr_cpuid(3,21)) return false;
+    unsigned a,b,c,d;
+    __cpuid(1,a,b,c,d);
+    if (!(c&(1u<<27))) return false;
+    unsigned lo,hi;
+    __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
+    return (lo&(1u<<19))!=0;
+}
+static inline void dmr_read_shared_prefetch(const void* ptr) {
+#if DMR_ENABLE_MOVRS_ASM
+    __asm__ volatile("prefetchrst2 (%0)" :: "r"(ptr));
+#else
+    (void)ptr;
+#endif
+}
+
 
 // Master switch for the per-call auto-configure (production default: on).
 // The tuning harness turns it off and pins explicit option values instead.
@@ -629,26 +692,50 @@ AVX512_TARGET static void bc_c2(const float* src, const Plan& p, float* dst, int
 
 // C=3: per 16-element chunk, 1-3 masked window loads shared by all 4 taps,
 // then one vpermps / vpermt2ps per tap; wide windows fall back to gather.
-AVX512_TARGET static void bc_c3(const float* src, const Plan& p, float* dst, int64_t px0, int64_t px1) {
+AVX512_TARGET static void bc_c3(const float* src, const Plan& p, float* dst, int64_t px0, int64_t px1, bool dmr_prefetchrst2, bool dmr_movrs) {
     const int64_t first = px0 * 3, last = px1 * 3;
     for (int64_t i = first; i < last; i += 16) {
         const int64_t g = i >> 4;
+        if (dmr_prefetchrst2 && g+1 < static_cast<int64_t>(p.c3_mode.size()) && p.c3_mode[g+1] != 0)
+            dmr_read_shared_prefetch(src+p.c3_start[g+1]);
         const uint8_t mode = p.c3_mode[g];
         __m512 v[4];
+        // Only the compact-window loads are replaced. Gather fallback stays unchanged.
+        // VMOVRSD supports mask-zero, so no over-read at image boundaries.
         if (mode != 0) {
             const float* w = src + p.c3_start[g];
             const int32_t* idx = p.c3_idx.data() + g * 64;
-            const __m512 w0 = _mm512_maskz_loadu_ps(p.c3_mask0[g], w);
+            __m512 w0;
+#if DMR_VECTOR_MOVRS_COMPILER
+            if (dmr_movrs) w0 = dmr_maskz_loadrs_ps(p.c3_mask0[g], w);
+            else
+#endif
+                w0 = _mm512_maskz_loadu_ps(p.c3_mask0[g], w);
             if (mode == 1) {
                 for (int tap = 0; tap < 4; ++tap)
                     v[tap] = _mm512_permutexvar_ps(_mm512_loadu_si512(idx + tap * 16), w0);
             } else if (mode == 2) {
-                const __m512 w1 = _mm512_maskz_loadu_ps(p.c3_mask1[g], w + 16);
+                __m512 w1;
+#if DMR_VECTOR_MOVRS_COMPILER
+                if (dmr_movrs) w1 = dmr_maskz_loadrs_ps(p.c3_mask1[g], w + 16);
+                else
+#endif
+                    w1 = _mm512_maskz_loadu_ps(p.c3_mask1[g], w + 16);
                 for (int tap = 0; tap < 4; ++tap)
                     v[tap] = _mm512_permutex2var_ps(w0, _mm512_loadu_si512(idx + tap * 16), w1);
             } else {   // three windows: indices 32..47 come from w2
-                const __m512 w1 = _mm512_maskz_loadu_ps(p.c3_mask1[g], w + 16);
-                const __m512 w2 = _mm512_maskz_loadu_ps(p.c3_mask2[g], w + 32);
+                __m512 w1;
+#if DMR_VECTOR_MOVRS_COMPILER
+                if (dmr_movrs) w1 = dmr_maskz_loadrs_ps(p.c3_mask1[g], w + 16);
+                else
+#endif
+                    w1 = _mm512_maskz_loadu_ps(p.c3_mask1[g], w + 16);
+                __m512 w2;
+#if DMR_VECTOR_MOVRS_COMPILER
+                if (dmr_movrs) w2 = dmr_maskz_loadrs_ps(p.c3_mask2[g], w + 32);
+                else
+#endif
+                    w2 = _mm512_maskz_loadu_ps(p.c3_mask2[g], w + 32);
                 const __m512i k32 = _mm512_set1_epi32(32);
                 for (int tap = 0; tap < 4; ++tap) {
                     const __m512i ix = _mm512_loadu_si512(idx + tap * 16);
@@ -665,10 +752,10 @@ AVX512_TARGET static void bc_c3(const float* src, const Plan& p, float* dst, int
 }
 
 AVX512_TARGET static void horizontal(const float* src,const Plan& p,float* dst,
-                                      int64_t px0,int64_t px1) {
+                                      int64_t px0,int64_t px1, bool dmr_prefetchrst2, bool dmr_movrs) {
     switch (p.fast) {
         case 4: bc_c4(src, p, dst, px0, px1); return;
-        case 3: bc_c3(src, p, dst, px0, px1); return;
+        case 3: bc_c3(src, p, dst, px0, px1, dmr_prefetchrst2, dmr_movrs); return;
         case 2: bc_c2(src, p, dst, px0, px1); return;
         default: break;
     }
@@ -719,12 +806,12 @@ struct ThreadScratch {
     AlignedBuffer pad;
 };
 
-void bicubic_resize_avx512(
+static void bicubic_resize_driver_base(
     const float* input_data, float* output_data,
     int64_t batches, int64_t channels,
     int64_t height_in, int64_t width_in,
     int64_t height_out, int64_t width_out,
-    bool channels_last, bool align_corners) {
+    bool channels_last, bool align_corners, bool prefetchrst2, bool movrs) {
     const std::shared_ptr<const Plan> plan_ptr = get_plan(
         channels, channels_last, height_in, width_in, height_out, width_out, align_corners);
     const Plan& p = *plan_ptr;
@@ -789,7 +876,7 @@ void bicubic_resize_avx512(
                         }
                         const int64_t off = req[t] * in_row_bytes;
                         const float* src = input_data + off;
-                        horizontal(src, p, rows[slot], px0, px1_pad);
+                        horizontal(src, p, rows[slot], px0, px1_pad, prefetchrst2, movrs);
                         keys[slot] = req[t];
                     }
                     hr[t] = rows[slot];
@@ -801,6 +888,109 @@ void bicubic_resize_avx512(
     }
 }
 
+
+#if DMR_APX_COMPILER
+DMR_APX_ATTR static void bicubic_resize_driver_apx(
+    const float* input_data, float* output_data,
+    int64_t batches, int64_t channels,
+    int64_t height_in, int64_t width_in,
+    int64_t height_out, int64_t width_out,
+    bool channels_last, bool align_corners, bool prefetchrst2, bool movrs) {
+    const std::shared_ptr<const Plan> plan_ptr = get_plan(
+        channels, channels_last, height_in, width_in, height_out, width_out, align_corners);
+    const Plan& p = *plan_ptr;
+    const bool pack64 = g_opt.pack64 != 0;
+
+    const int64_t planes = channels_last ? 1 : channels;
+    const int64_t row_count = batches * planes * height_out;
+    const int64_t in_row_bytes = width_in * p.ce;
+    const int64_t total_input_bytes = batches * channels * height_in * width_in;
+    const int64_t rs = p.ring_stride;
+
+    int threads = 1;
+#ifdef _OPENMP
+    threads = omp_get_max_threads();
+    if (g_opt.min_work_per_thread > 0) {
+        const int64_t work = row_count * p.row_work;
+        threads = static_cast<int>(std::max<int64_t>(
+            1, std::min<int64_t>(threads, work / g_opt.min_work_per_thread)));
+    }
+    threads = static_cast<int>(std::min<int64_t>(threads, row_count));
+#endif
+
+    #pragma omp parallel num_threads(threads) if (threads > 1)
+    {
+        int thread_count = 1, thread_id = 0;
+#ifdef _OPENMP
+        thread_count = omp_get_num_threads();
+        thread_id = omp_get_thread_num();
+#endif
+        const int64_t begin = row_count * thread_id / thread_count;
+        const int64_t end = row_count * (thread_id + 1) / thread_count;
+
+        static thread_local ThreadScratch ts;
+        float* ring = reinterpret_cast<float*>(ts.ring.get(static_cast<size_t>(4 * rs) * sizeof(float)));
+
+        for (int64_t px0 = 0; px0 < width_out && begin < end; px0 += p.tile_px) {
+            const int64_t px1 = std::min(px0 + p.tile_px, width_out);
+            const int64_t px1_pad = px0 + round_up(px1 - px0, p.px_block);
+            const int64_t e0 = px0 * p.ce;
+            const int64_t n_out = (px1 - px0) * p.ce;
+
+            float* rows[4] = {ring, ring + rs, ring + 2 * rs, ring + 3 * rs};
+            int64_t keys[4] = {-1, -1, -1, -1};
+
+            for (int64_t row = begin; row < end; ++row) {
+                const int64_t y = row % height_out;
+                const int64_t plane = row / height_out;
+                int64_t req[4];
+                for (int t = 0; t < 4; ++t) req[t] = plane * height_in + p.y_coords[y][t];
+
+                const float* hr[4];
+                for (int t = 0; t < 4; ++t) {
+                    int slot = -1;
+                    for (int c = 0; c < 4; ++c) {
+                        if (keys[c] == req[t]) { slot = c; break; }
+                    }
+                    if (slot < 0) {
+                        for (int c = 0; c < 4 && slot < 0; ++c) {
+                            bool used = false;
+                            for (int o = 0; o < 4; ++o) used |= keys[c] == req[o];
+                            if (!used) slot = c;
+                        }
+                        const int64_t off = req[t] * in_row_bytes;
+                        const float* src = input_data + off;
+                        horizontal(src, p, rows[slot], px0, px1_pad, prefetchrst2, movrs);
+                        keys[slot] = req[t];
+                    }
+                    hr[t] = rows[slot];
+                }
+                vertical(hr[0], hr[1], hr[2], hr[3], p.y_weights[y],
+                         output_data + row * p.row_work + e0, n_out, pack64);
+            }
+        }
+    }
+}
+
+#endif
+  void bicubic_resize_avx512(
+      const float* input_data, float* output_data,
+      int64_t batches, int64_t channels,
+      int64_t height_in, int64_t width_in,
+      int64_t height_out, int64_t width_out,
+      bool channels_last, bool align_corners) {
+      const bool prefetchrst2 = g_opt.dmr_prefetchrst2 != 0 && DMR_ENABLE_MOVRS_ASM && dmr_has_movrs();
+      const bool movrs = g_opt.dmr_movrs != 0 && DMR_VECTOR_MOVRS_COMPILER && dmr_has_vector_movrs();
+#if DMR_APX_COMPILER
+      if (g_opt.dmr_apx != 0 && dmr_has_apx()) {
+          bicubic_resize_driver_apx(input_data, output_data, batches, channels,
+              height_in, width_in, height_out, width_out, channels_last, align_corners, prefetchrst2, movrs);
+          return;
+      }
+#endif
+      bicubic_resize_driver_base(input_data, output_data, batches, channels,
+          height_in, width_in, height_out, width_out, channels_last, align_corners, prefetchrst2, movrs);
+  }
 // name -> option, for Python-side ablation. Returns false for unknown names.
 bool set_option(const std::string& name, int value) {
     if (name == "vbmi") g_opt.vbmi = value;
@@ -810,6 +1000,10 @@ bool set_option(const std::string& name, int value) {
     else if (name == "tile_pixels") g_opt.tile_pixels = value;
     else if (name == "min_work_per_thread") g_opt.min_work_per_thread = value;
     else if (name == "nhwc_fast") g_opt.nhwc_fast = value;
+    else if (name == "dmr_apx") g_opt.dmr_apx = value;
+    else if (name == "dmr_prefetchrst2") g_opt.dmr_prefetchrst2 = value;
+    else if (name == "dmr_movrs") g_opt.dmr_movrs = value;
+
     else if (name == "auto_config") {
         g_auto_config_enabled.store(value != 0, std::memory_order_relaxed);
     }
@@ -822,25 +1016,7 @@ bool set_option(const std::string& name, int value) {
 #ifndef AVX512_BICUBIC_NO_TORCH
 namespace {
 
-// Number of OpenMP worker threads in the current process. The pool is fixed at
-// process start (OMP_NUM_THREADS), so this is stable for the life of the
-// process and can drive per-shape option selection without a lock.
-static int runtime_thread_count() {
-#ifdef _OPENMP
-    int t = omp_get_max_threads();
-    if (t > 0) return t;
-#endif
-    return 1;
-}
-
-// Auto-configure bicubic optimization per call.
-//
-// The rule table below is derived from the per-case single-knob sweep in
-// scripts/find_optimal_config.py (results/optimal_config/optimal_all.csv).
-// With the master switch off (tuning) g_opt is left to explicit set_option
-// values; with it on (production) this picks the empirically-greedy knob set
-// for the current (size, scale, layout, batch, threads) shape. `-1` = leave the
-// knob to the kernel's own auto decision.
+// Apply the central per-shape rules (avx512_auto_config.h) to g_opt.
 static void auto_configure_bicubic_optimization(
     int64_t batch_size,
     int64_t h_in,
@@ -848,71 +1024,15 @@ static void auto_configure_bicubic_optimization(
     int64_t h_out,
     int64_t w_out,
     bool is_channels_last) {
-
-    const int64_t max_dim = std::max(h_in, w_in);
-    const double scale_h = static_cast<double>(h_out) / static_cast<double>(h_in);
-    const double scale_w = static_cast<double>(w_out) / static_cast<double>(w_in);
-    const double scale = std::min(scale_h, scale_w);   // worst-axis contraction
-    const bool downscale = scale < 0.75;
-    const bool is_small = max_dim < 512;
-    const bool is_medium = max_dim >= 512 && max_dim <= 1280;
-    const bool is_batch = batch_size > 1;
-    const bool mt = runtime_thread_count() > 1;
-
-    // min_work_per_thread: 0 = split as fine as possible (best once the pool
-    // is actually parallel); otherwise keep work chunks large to stay mostly
-    // serial on a single worker. Sweep (optimal_config_20261209): at 4T the
-    // winner is mwpt=32768 on 22/34 cases, at 8T mwpt=0 on 23/34 — so only
-    // go fully fine-grained once the pool is wide.
-    const int threads = runtime_thread_count();
-    int mwt = threads >= 8 ? 0 : 32768;
-
-    if (is_batch) {
-        // Batch (N > 1): always parallelise; vbmi+pack64 win at 8T on both
-        // the upscale and downscale batch cases.
-        bicubic::g_opt.vbmi = 1;
-        bicubic::g_opt.pack64 = 1;
-        bicubic::g_opt.pad_lines = 0;
-        bicubic::g_opt.plan_cache = 1;
-        bicubic::g_opt.tile_pixels = 128;
-        bicubic::g_opt.min_work_per_thread = 0;
-    } else if (is_small) {
-        // Small: cheap plan_cache reuse helps; vbmi=1 for the up/1:1 cases.
-        bicubic::g_opt.vbmi = 1;
-        bicubic::g_opt.pack64 = -1;
-        bicubic::g_opt.pad_lines = 0;
-        bicubic::g_opt.plan_cache = 1;
-        bicubic::g_opt.tile_pixels = 0;
-        bicubic::g_opt.min_work_per_thread = mwt;
-    } else if (is_medium) {
-        // Medium: vbmi=1 on the 1:1/upscale family; plan_cache + pad_lines=1
-        // and full parallelism on the downscale family. Sweep: plan_cache=1
-        // wins 18/34 at 8T, so enable it whenever the pool is parallel.
-        bicubic::g_opt.vbmi = 1;
-        bicubic::g_opt.pack64 = -1;
-        bicubic::g_opt.pad_lines = is_channels_last ? -1 : (downscale ? 1 : 0);
-        bicubic::g_opt.plan_cache = mt ? 1 : -1;
-        bicubic::g_opt.tile_pixels = !downscale && (is_channels_last || mt) ? 128 : 0;
-        bicubic::g_opt.min_work_per_thread = mwt;
-    } else {
-        // Large: heavy downscale (video/photo) is dominated by plan_cache;
-        // upscale/1:1 by vbmi + pack64 (+ tile=128 once the pool is wide).
-        if (downscale) {
-            bicubic::g_opt.vbmi = 1;
-            bicubic::g_opt.pack64 = -1;
-            bicubic::g_opt.pad_lines = -1;
-            bicubic::g_opt.plan_cache = 1;
-            bicubic::g_opt.tile_pixels = 0;
-        } else {
-            bicubic::g_opt.vbmi = 1;
-            bicubic::g_opt.pack64 = 1;
-            bicubic::g_opt.pad_lines = -1;
-            // Sweep: plan_cache=1 wins 18/34 at 8T even on upscale/1:1 large.
-            bicubic::g_opt.plan_cache = mt ? 1 : -1;
-            bicubic::g_opt.tile_pixels = mt ? 128 : 0;
-        }
-        bicubic::g_opt.min_work_per_thread = mwt;
-    }
+    const auto cfg = avx512_resize::auto_configure_bicubic_f32(
+        batch_size, h_in, w_in, h_out, w_out, is_channels_last);
+    bicubic::g_opt.vbmi = cfg.vbmi;
+    bicubic::g_opt.pack64 = cfg.pack64;
+    bicubic::g_opt.pad_lines = cfg.pad_lines;
+    bicubic::g_opt.plan_cache = cfg.plan_cache;
+    bicubic::g_opt.tile_pixels = cfg.tile_pixels;
+    bicubic::g_opt.min_work_per_thread = cfg.min_work_per_thread;
+    bicubic::g_opt.nhwc_fast = cfg.nhwc_fast;
 }
 
 torch::Tensor avx512_bicubic_resize(
@@ -972,11 +1092,17 @@ torch::Tensor avx512_bicubic_resize_py(
 
 bool check_avx512bw() { return avx512_resize::has_avx512bw(); }
 
-std::string get_version() { return "0.5.0-fp32-nhwc"; }
+std::string get_version() { return "0.5.1-fp32-dmr-experimental"; }
 
 std::string get_build_info() {
     std::string info = "PyTorch Resize AVX-512 Extension (Bicubic) v0.5.0-fp32\n";
     info += "AVX-512BW kernels: target-attributed and runtime-dispatched\n";
+      info += std::string("DMR APX compiler: ") + (DMR_APX_COMPILER ? "yes" : "no") + "\n";
+      info += std::string("DMR MOVRS assembler: ") + (DMR_ENABLE_MOVRS_ASM ? "yes" : "no") + "\n";
+      info += std::string("DMR APX runtime: ") + (bicubic::dmr_has_apx() ? "yes" : "no") + "\n";
+      info += std::string("DMR MOVRS runtime: ") + (bicubic::dmr_has_movrs() ? "yes" : "no") + "\n";
+      info += std::string("DMR vector MOVRS compiler: ") + (DMR_VECTOR_MOVRS_COMPILER ? "yes" : "no") + "\n";
+      info += std::string("DMR vector MOVRS runtime: ") + (bicubic::dmr_has_vector_movrs() ? "yes" : "no") + "\n";
     info += std::string("AVX512-VBMI paths: ") + (avx512_resize::has_avx512vbmi() ? "available" : "not available") + "\n";
 #if defined(__GNUC__)
     info += "Compiler: GCC " + std::to_string(__GNUC__) + "." +
@@ -994,7 +1120,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "AVX-512BW optimized bicubic resize for float32 tensors",
           py::arg("input"), py::arg("output_size"), py::arg("align_corners"));
     m.def("set_option", &bicubic::set_option,
-          "Ablation: vbmi | pack64 | pad_lines | plan_cache | tile_pixels | min_work_per_thread | nhwc_fast | auto_config",
+          "Ablation: vbmi | pack64 | pad_lines | plan_cache | tile_pixels | min_work_per_thread | nhwc_fast | dmr_apx | dmr_prefetchrst2 | dmr_movrs | auto_config",
           py::arg("name"), py::arg("value"));
     m.def("set_auto_config", &bicubic::set_auto_config_enabled,
           "Enable/disable the per-call auto-configure (sweeps disable it)",

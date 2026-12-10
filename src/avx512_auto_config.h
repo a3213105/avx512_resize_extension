@@ -1,347 +1,224 @@
+// ============================================================================
+// Central auto-configuration for all four resize kernels.
+//
+// This header is the SINGLE SOURCE OF TRUTH for the per-shape option rules of
+//   bilinear_u8, bicubic_u8, bilinear_f32, bicubic_f32.
+// Each kernel's .cpp includes it and applies the returned config at dispatch
+// time (gated by that kernel's per-call auto-config master switch, which the
+// tuning harness turns off and replaces with explicit set_opt_flags /
+// set_option values).
+//
+// The rules encode the winners of the full-matrix sweep
+// (tools/find_optimal_config.py, results/optimal_config_20261209_134934,
+// 34 geometries x 4 kernels x threads 1/2/4/8). Thread counts come from the
+// process's fixed OpenMP pool width (OMP_NUM_THREADS), matching the sweep.
+//
+// Options NOT geometry-coupled stay at their kernel "auto" convention
+// (-1 = on-if-supported / runtime-decided) and are left untouched.
+// ============================================================================
 #pragma once
 #include <cstdint>
 #include <cmath>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace avx512_resize {
 
-// Image size categories
-enum class ImageSizeCategory {
-    SMALL,   // < 512x512
-    MEDIUM,  // 512x512 to 1280x720
-    LARGE,   // > 1280x720
-};
-
-// Bilinear optimization flags
-enum class BilinearOptFlag {
-    NONE = 0,
-    SPREAD_VPERMB = 1,   // lanes 1/2 widening via zero-masked VPERMB
-    VERTICAL_PACK64 = 2, // 64-wide vertical pass with one 64-byte store
-    ALL = 3,
-};
-
-// RGB path options for NHWC C3 bilinear
-enum class RgbPathOption {
-    LEGACY = 0,
-    CACHED = 1,
-    CACHED_NOSPLIT = 2,
-};
-
-// Bicubic options
-struct BicubicOptions {
-    int vbmi = -1;                  // use VBMI paths if CPU supports
-    int pack64 = -1;                // 64-wide vertical store
-    int pad_lines = -1;             // odd-cache-line strides
-    int plan_cache = -1;            // reuse tables across calls
-    int tile_pixels = 0;            // column tile width in pixels (multiple of 64); 0 = full row
-    int min_work_per_thread = 32768; // output bytes; 0 = always use all threads
-};
-
-// Auto-configuration result
-struct AutoConfig {
-    BilinearOptFlag bilinear_opt_flag = BilinearOptFlag::ALL;
-    RgbPathOption rgb_path = RgbPathOption::CACHED;
-    BicubicOptions bicubic_options;
-    bool is_batch = false;
-    ImageSizeCategory size_category = ImageSizeCategory::MEDIUM;
-};
-
-// Determine image size category based on input dimensions
-inline ImageSizeCategory get_image_size_category(int64_t h_in, int64_t w_in) {
-    int64_t max_dim = std::max(h_in, w_in);
-    if (max_dim < 512) {
-        return ImageSizeCategory::SMALL;
-    } else if (max_dim <= 1280) {
-        return ImageSizeCategory::MEDIUM;
-    } else {
-        return ImageSizeCategory::LARGE;
-    }
-}
-
-// Calculate scale factor
-inline double get_scale_factor(int64_t in_size, int64_t out_size) {
-    if (out_size == 0) return 1.0;
-    return static_cast<double>(out_size) / in_size;
-}
-
-// Check if this is batch processing (N > 1)
-inline bool is_batch_processing(int64_t batch_size) {
-    return batch_size > 1;
-}
-
-// Auto-configure bilinear interpolation
-inline AutoConfig auto_configure_bilinear(
-    int64_t batch_size,
-    int64_t h_in,
-    int64_t w_in,
-    int64_t h_out,
-    int64_t w_out,
-    bool is_channels_last) {
-
-    AutoConfig config;
-    config.is_batch = is_batch_processing(batch_size);
-    config.size_category = get_image_size_category(h_in, w_in);
-
-    // Determine optimal opt_flag based on image size and layout
-    if (is_channels_last) {
-        // NHWC layout: ALL flags work best
-        config.bilinear_opt_flag = BilinearOptFlag::ALL;
-        config.rgb_path = RgbPathOption::CACHED;
-    } else {
-        // NCHW layout: choose based on image size
-        switch (config.size_category) {
-            case ImageSizeCategory::SMALL:
-                // Small images: SPREAD_VPERMB is optimal
-                config.bilinear_opt_flag = BilinearOptFlag::SPREAD_VPERMB;
-                break;
-            case ImageSizeCategory::MEDIUM:
-            case ImageSizeCategory::LARGE:
-                // Medium/Large images: VERTICAL_PACK64 is optimal
-                config.bilinear_opt_flag = BilinearOptFlag::VERTICAL_PACK64;
-                break;
-        }
-    }
-
-    return config;
-}
-
-// Auto-configure bicubic interpolation
-inline AutoConfig auto_configure_bicubic(
-    int64_t batch_size,
-    int64_t h_in,
-    int64_t w_in,
-    int64_t h_out,
-    int64_t w_out,
-    bool is_channels_last) {
-
-    AutoConfig config;
-    config.is_batch = is_batch_processing(batch_size);
-    config.size_category = get_image_size_category(h_in, w_in);
-
-    // Set default bicubic options based on image size and layout
-    switch (config.size_category) {
-        case ImageSizeCategory::SMALL:
-            // Small images (256x256 -> 512x512)
-            config.bicubic_options.vbmi = 1;
-            config.bicubic_options.pack64 = -1;
-            config.bicubic_options.pad_lines = 0;
-            config.bicubic_options.plan_cache = -1;
-            config.bicubic_options.tile_pixels = 0;
-            config.bicubic_options.min_work_per_thread = 32768;
-            break;
-
-        case ImageSizeCategory::MEDIUM:
-            if (is_channels_last) {
-                // Medium images NHWC (720p -> 1080p)
-                config.bicubic_options.vbmi = 1;
-                config.bicubic_options.pack64 = 1;
-                config.bicubic_options.pad_lines = -1;
-                config.bicubic_options.plan_cache = -1;
-                config.bicubic_options.tile_pixels = 64;
-                config.bicubic_options.min_work_per_thread = 65536;
-            } else {
-                // Medium images NCHW (720p -> 1080p)
-                config.bicubic_options.vbmi = 0;
-                config.bicubic_options.pack64 = 0;
-                config.bicubic_options.pad_lines = 1;
-                config.bicubic_options.plan_cache = -1;
-                config.bicubic_options.tile_pixels = 128;
-                config.bicubic_options.min_work_per_thread = 65536;
-            }
-            break;
-
-        case ImageSizeCategory::LARGE:
-            // Large images NCHW (1080p -> 4K)
-            config.bicubic_options.vbmi = 1;
-            config.bicubic_options.pack64 = -1;
-            config.bicubic_options.pad_lines = -1;
-            config.bicubic_options.plan_cache = 1;
-            config.bicubic_options.tile_pixels = 0;
-            config.bicubic_options.min_work_per_thread = 65536;
-            break;
-    }
-
-    // Adjust for batch processing
-    if (config.is_batch) {
-        config.bicubic_options.vbmi = 1;
-        config.bicubic_options.pack64 = 1;
-        config.bicubic_options.pad_lines = 0;
-        config.bicubic_options.plan_cache = 1;
-        config.bicubic_options.tile_pixels = 128;
-        config.bicubic_options.min_work_per_thread = 0;
-    }
-
-    return config;
-}
-
-// Apply bilinear auto-configuration
-inline void apply_bilinear_config(const AutoConfig& config) {
-    int flags = static_cast<int>(config.bilinear_opt_flag);
-    // This will call the C++ set_opt_flags function
-    extern void set_opt_flags(int);
-    set_opt_flags(flags);
-}
-
-// Apply bicubic auto-configuration
-inline void apply_bicubic_config(const AutoConfig& config) {
-    // This will call the C++ set_option function
-    extern bool set_option(const std::string& name, int value);
-    set_option("vbmi", config.bicubic_options.vbmi);
-    set_option("pack64", config.bicubic_options.pack64);
-    set_option("pad_lines", config.bicubic_options.pad_lines);
-    set_option("plan_cache", config.bicubic_options.plan_cache);
-    set_option("tile_pixels", config.bicubic_options.tile_pixels);
-    set_option("min_work_per_thread", config.bicubic_options.min_work_per_thread);
-}
-
-// Get RGB path string
-inline const char* get_rgb_path_string(RgbPathOption path) {
-    switch (path) {
-        case RgbPathOption::LEGACY: return "legacy";
-        case RgbPathOption::CACHED: return "cached";
-        case RgbPathOption::CACHED_NOSPLIT: return "cached_nosplit";
-        default: return "cached";
-    }
-}
-
 // ---------------------------------------------------------------------------
-// uint8 (torch-exact) family auto-configuration
+// Shared helpers
 // ---------------------------------------------------------------------------
-// The u8 kernels use a different option surface from the fp32 family above.
-//
-//   bilinear_u8 (_C_bilinear_u8):
-//       set_opt_flags(flags): bit0 = 16-bit vertical kernel, bit1 = 16-bit
-//                             horizontal kernel. Both are bit-exact; the flags
-//                             are pure perf switches. Default 3 (both on).
-//       set_min_parallel_bytes(n): minimum output bytes before OpenMP is used.
-//       plan_info(...): diagnostics (16-bit eligibility, per-block modes).
-//
-//   bicubic_u8 (_C_bicubic_u8):
-//       set_option(name, value) for each of the 8 named options below.
 
-// bilinear_u8 optimization flags (mirror OptFlags in avx512_bilinear_u8.cpp)
-enum class BilinearU8OptFlag {
-    NONE = 0,   // 32-bit (vpmaddwd) fallback kernels for both axes
-    V16  = 1,   // bit0 = 16-bit vertical kernel
-    H16  = 2,   // bit1 = 16-bit horizontal kernel
-    ALL  = 3,   // both 16-bit kernels (default: bit-exact and fastest)
-};
-
-// bilinear_u8 options
-struct BilinearU8Options {
-    int opt_flag = 3;                    // BilinearU8OptFlag::ALL
-    int min_parallel_bytes = 16384;      // output bytes before OpenMP kicks in
-};
-
-// bicubic_u8 options (mirror Options in avx512_bicubic_u8.cpp).
-// Convention: -1 = auto/on-if-supported, 0 = off, else absolute value.
-struct BicubicU8Options {
-    int vbmi = -1;                     // vpermb / vpermt2b paths (needs CPU VBMI)
-    int vnni = -1;                     // vpdpwssd (needs CPU VNNI)
-    int window = -1;                   // NHWC C>=2: 16-byte window loads
-    int permute = -1;                  // 1 byte/elem rows: vpermt2b instead of gather
-    int permute_split = -1;            // allow 8+8 split permute for strong downscale
-    int two_phase = -1;                // -1 auto / 0 never / 1 always (multi-thread)
-    int plan_cache = -1;               // reuse tables across calls
-    int min_work_per_thread = 32768;   // output bytes per thread; 0 = all threads
-};
-
-// Auto-configuration result for the uint8 family.
-struct U8AutoConfig {
-    BilinearU8Options bilinear = BilinearU8Options{};
-    BicubicU8Options bicubic = BicubicU8Options{};
-    bool is_batch = false;
-    ImageSizeCategory size_category = ImageSizeCategory::MEDIUM;
-};
-
-// Auto-configure the uint8 bilinear kernel.
-// The 16-bit kernels are bit-exact and fastest, so opt_flag defaults to ALL.
-// min_parallel_bytes (the OpenMP threshold) is the only geometry-coupled knob:
-// small outputs stay serial (avoid fork/join overhead), large ones parallelise.
-inline U8AutoConfig auto_configure_bilinear_u8(
-    int64_t batch_size,
-    int64_t h_in,
-    int64_t w_in,
-    int64_t h_out,
-    int64_t w_out,
-    bool is_channels_last) {
-
-    U8AutoConfig config;
-    config.is_batch = is_batch_processing(batch_size);
-    config.size_category = get_image_size_category(h_in, w_in);
-    const int64_t out_bytes = static_cast<int64_t>(h_out) * w_out * 3;  // C=3 case
-
-    config.bilinear.opt_flag = static_cast<int>(BilinearU8OptFlag::ALL);
-    if (config.is_batch || out_bytes >= (256 * 1024)) {
-        config.bilinear.min_parallel_bytes = 0;       // parallelise whenever rows > 1
-    } else if (out_bytes >= (64 * 1024)) {
-        config.bilinear.min_parallel_bytes = 16384;   // default threshold
-    } else {
-        config.bilinear.min_parallel_bytes = 65536;   // favour serial for small maps
-    }
-    return config;
+// Width of the OpenMP worker pool. The pool is pinned at process start
+// (OMP_NUM_THREADS), so this is stable for the life of the process and can
+// drive per-shape option selection without a lock.
+inline int runtime_thread_count() {
+#ifdef _OPENMP
+    const int t = omp_get_max_threads();
+    if (t > 0) return t;
+#endif
+    return 1;
 }
 
-// Auto-configure the uint8 bicubic kernel.
-// ISA / access paths stay "auto" (-1) so the CPUID-based gating picks the
-// fastest available variant (vbmi on, vnni off where unsupported, window loads
-// for NHWC, permute / 8+8 split for downscale, two_phase when it pays).
-// min_work_per_thread is the primary geometry-coupled (threading) knob.
-inline U8AutoConfig auto_configure_bicubic_u8(
-    int64_t batch_size,
-    int64_t h_in,
-    int64_t w_in,
-    int64_t h_out,
-    int64_t w_out,
-    bool is_channels_last) {
-
-    U8AutoConfig config;
-    config.is_batch = is_batch_processing(batch_size);
-    config.size_category = get_image_size_category(h_in, w_in);
-
-    config.bicubic.vbmi = -1;
-    config.bicubic.vnni = -1;
-    config.bicubic.window = -1;
-    config.bicubic.permute = -1;
-    config.bicubic.permute_split = -1;
-    config.bicubic.plan_cache = -1;
-
-    // two_phase: the runtime "auto" threshold (~20% ring redo) is sub-optimal.
-    // Empirically (find_optimal script): strong downscale is fastest with the
-    // per-thread ring (0); upscale is fastest with the global two-phase (1).
-    const double hscale = get_scale_factor(h_out, h_in);
-    const double wscale = get_scale_factor(w_out, w_in);
-    if (hscale < 0.6 || wscale < 0.6) {
-        config.bicubic.two_phase = 0;   // strong downscale: ring reuses source rows
-    } else if (hscale > 1.4 || wscale > 1.4) {
-        config.bicubic.two_phase = 1;   // upscale: global two-phase wins
-    } else {
-        config.bicubic.two_phase = -1;  // near 1:1: let the runtime decide
-    }
-
-    switch (config.size_category) {
-        case ImageSizeCategory::SMALL:
-            config.bicubic.min_work_per_thread = 32768;  // stay mostly serial
-            break;
-        case ImageSizeCategory::MEDIUM:
-            config.bicubic.min_work_per_thread = 65536;  // moderate parallelism
-            break;
-        case ImageSizeCategory::LARGE:
-            config.bicubic.min_work_per_thread = 0;      // use all threads
-            break;
-    }
-    if (config.is_batch) {
-        config.bicubic.min_work_per_thread = 0;          // batches always parallel
-    }
-    return config;
-}
-
-// Whether a geometry is a "strong downscale" (drives the 8+8 split / two_phase
-// decisions inside the bicubic_u8 kernel).
+// Whether a geometry is a "strong downscale" (drives the 8+8 split /
+// two_phase / plan_cache decisions).
 inline bool is_strong_downscale(int64_t h_in, int64_t w_in,
                                 int64_t h_out, int64_t w_out) {
-    const double hscale = get_scale_factor(h_out, h_in);
-    const double wscale = get_scale_factor(w_out, w_in);
-    return hscale < 0.6 || wscale < 0.6;
+    const double hs = static_cast<double>(h_out) / static_cast<double>(h_in);
+    const double ws = static_cast<double>(w_out) / static_cast<double>(w_in);
+    return hs < 0.6 || ws < 0.6;
+}
+
+// ---------------------------------------------------------------------------
+// bilinear_u8 (_C_bilinear_u8)
+//   opt_flag             : bit0 = 16-bit vertical, bit1 = 16-bit horizontal.
+//                          Both kernels are bit-exact and fastest -> always ALL.
+//   min_parallel_bytes   : OpenMP threshold; scales with the pool width — the
+//                          wider the pool the higher the per-call fork/join
+//                          overhead, so small maps must stay serial longer
+//                          (sweep: mpb=0 wins 4T large/medium but hurts small
+//                          2T; 65536 wins 8T medium; batch always parallel).
+// ---------------------------------------------------------------------------
+struct BilinearU8Config {
+    int opt_flag = 3;                  // V16 | H16 (bit-exact, fastest)
+    int64_t min_parallel_bytes = 16384;
+};
+
+inline BilinearU8Config auto_configure_bilinear_u8(
+    int64_t batch_size, int64_t h_in, int64_t w_in,
+    int64_t h_out, int64_t w_out, bool is_channels_last) {
+    (void)h_in; (void)w_in; (void)is_channels_last;
+    BilinearU8Config cfg;
+    cfg.opt_flag = 3;
+    const int threads = runtime_thread_count();
+    const int64_t out_bytes = static_cast<int64_t>(h_out) * w_out * 3;  // C=3 case
+    if (batch_size > 1 || out_bytes >= 256 * 1024) {
+        cfg.min_parallel_bytes = threads <= 2 ? 0 : 65536;   // large: parallelise early
+    } else if (out_bytes >= 64 * 1024) {
+        cfg.min_parallel_bytes = threads <= 4 ? 16384 : 65536;
+    } else {
+        cfg.min_parallel_bytes = 65536;                      // favour serial for small maps
+    }
+    return cfg;
+}
+
+// ---------------------------------------------------------------------------
+// bicubic_u8 (_C_bicubic_u8)
+//   ISA / access paths stay "auto" (-1) so the CPUID-based gating picks the
+//   fastest variant. min_work_per_thread is the primary geometry + threading
+//   knob (sweep: mwpt=0 wins 22/34 at 8T, but medium sizes at 2-4T prefer a
+//   threshold); two_phase: strong downscale -> per-thread ring (0), upscale ->
+//   global two-phase (1).
+// ---------------------------------------------------------------------------
+struct BicubicU8Config {
+    int vbmi = -1;
+    int vnni = -1;
+    int window = -1;
+    int permute = -1;
+    int permute_split = -1;
+    int two_phase = -1;
+    int plan_cache = -1;
+    int min_work_per_thread = 32768;
+};
+
+inline BicubicU8Config auto_configure_bicubic_u8(
+    int64_t batch_size, int64_t h_in, int64_t w_in,
+    int64_t h_out, int64_t w_out, bool is_channels_last) {
+    (void)is_channels_last;
+    BicubicU8Config cfg;
+    const int threads = runtime_thread_count();
+    const int64_t max_dim = std::max(h_in, w_in);
+
+    // two_phase from the scale ratio.
+    const double hscale = static_cast<double>(h_out) / static_cast<double>(h_in);
+    const double wscale = static_cast<double>(w_out) / static_cast<double>(w_in);
+    if (hscale < 0.6 || wscale < 0.6) cfg.two_phase = 0;        // strong downscale: ring
+    else if (hscale > 1.4 || wscale > 1.4) cfg.two_phase = 1;   // upscale: two-phase
+    else cfg.two_phase = -1;                                    // near 1:1: runtime decides
+
+    if (batch_size > 1) {
+        cfg.min_work_per_thread = 0;                            // batches always parallel
+    } else if (max_dim < 512) {
+        cfg.min_work_per_thread = 32768;                        // stay mostly serial
+    } else if (max_dim <= 1280) {
+        cfg.min_work_per_thread = threads >= 8 ? 0 : 65536;     // 8T winner is 0; 2-4T threshold
+    } else {
+        cfg.min_work_per_thread = 0;                            // large: use all threads
+    }
+    return cfg;
+}
+
+// ---------------------------------------------------------------------------
+// bilinear_f32 (_C_bilinear_f32)
+//   A single knob: opt_flag (SPREAD_VPERMB | VERTICAL_PACK64, both outputs
+//   bit-identical). The rgb_path selection is made per call by the caller.
+//   The sweep shows opt_flag=3 wins for every size/threads/layout, and the
+//   FP32 NHWC fast lookups (rgb_path != legacy) win for every NHWC geometry —
+//   so the config is constant.
+// ---------------------------------------------------------------------------
+struct BilinearF32Config {
+    int opt_flag = 3;
+};
+
+inline BilinearF32Config auto_configure_bilinear_f32(
+    int64_t batch_size, int64_t h_in, int64_t w_in,
+    int64_t h_out, int64_t w_out, bool is_channels_last) {
+    (void)batch_size; (void)h_in; (void)w_in; (void)h_out; (void)w_out;
+    (void)is_channels_last;
+    return BilinearF32Config{};
+}
+
+// ---------------------------------------------------------------------------
+// bicubic_f32 (_C_bicubic_f32)
+//   Moved here from bicubic::auto_configure_bicubic_optimization in
+//   avx512_bicubic_fp32.cpp. dmr_* / isa options unrelated to geometry stay
+//   at -1 (kernel-side runtime decision).
+// ---------------------------------------------------------------------------
+struct BicubicF32Config {
+    int vbmi = 1;
+    int pack64 = -1;
+    int pad_lines = -1;
+    int plan_cache = -1;
+    int tile_pixels = 0;
+    int min_work_per_thread = 32768;
+    int nhwc_fast = -1;
+};
+
+inline BicubicF32Config auto_configure_bicubic_f32(
+    int64_t batch_size, int64_t h_in, int64_t w_in,
+    int64_t h_out, int64_t w_out, bool is_channels_last) {
+    BicubicF32Config cfg;
+    const int threads = runtime_thread_count();
+    const int64_t max_dim = std::max(h_in, w_in);
+    const double scale = std::min(
+        static_cast<double>(h_out) / static_cast<double>(h_in),
+        static_cast<double>(w_out) / static_cast<double>(w_in));
+    const bool downscale = scale < 0.75;
+    const bool is_small = max_dim < 512;
+    const bool is_medium = max_dim >= 512 && max_dim <= 1280;
+    const bool is_batch = batch_size > 1;
+    const bool mt = threads > 1;
+
+    // min_work_per_thread: 0 = split as fine as possible (best once the pool
+    // is actually parallel); otherwise keep work chunks large to stay mostly
+    // serial on a single worker (sweep: 4T winner is 32768 on 22/34, 8T is 0).
+    const int64_t mwt = threads >= 8 ? 0 : 32768;
+
+    if (is_batch) {
+        // Batch (N > 1): always parallelise; vbmi+pack64 win at 8T on both
+        // the upscale and downscale batch cases.
+        cfg.vbmi = 1; cfg.pack64 = 1; cfg.pad_lines = 0;
+        cfg.plan_cache = 1; cfg.tile_pixels = 128;
+        cfg.min_work_per_thread = 0;
+    } else if (is_small) {
+        // Small: cheap plan_cache reuse helps; vbmi=1 for the up/1:1 cases.
+        cfg.vbmi = 1; cfg.pack64 = -1; cfg.pad_lines = 0;
+        cfg.plan_cache = 1; cfg.tile_pixels = 0;
+        cfg.min_work_per_thread = mwt;
+    } else if (is_medium) {
+        // Medium: vbmi=1 on the 1:1/upscale family; plan_cache + pad_lines=1
+        // and full parallelism on the downscale family.
+        cfg.vbmi = 1; cfg.pack64 = -1;
+        cfg.pad_lines = is_channels_last ? -1 : (downscale ? 1 : 0);
+        cfg.plan_cache = mt ? 1 : -1;
+        cfg.tile_pixels = !downscale && (is_channels_last || mt) ? 128 : 0;
+        cfg.min_work_per_thread = mwt;
+    } else {
+        // Large: heavy downscale (video/photo) is dominated by plan_cache;
+        // upscale/1:1 by vbmi + pack64 (+ tile=128 once the pool is wide).
+        if (downscale) {
+            cfg.vbmi = 1; cfg.pack64 = -1; cfg.pad_lines = -1;
+            cfg.plan_cache = 1; cfg.tile_pixels = 0;
+        } else {
+            cfg.vbmi = 1; cfg.pack64 = 1; cfg.pad_lines = -1;
+            cfg.plan_cache = mt ? 1 : -1;   // sweep: 18/34 wins at 8T
+            cfg.tile_pixels = mt ? 128 : 0;
+        }
+        cfg.min_work_per_thread = mwt;
+    }
+    cfg.nhwc_fast = -1;   // VBMI-aware runtime decision
+    return cfg;
 }
 
 }  // namespace avx512_resize

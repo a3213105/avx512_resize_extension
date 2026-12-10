@@ -46,6 +46,7 @@
 #include <torch/extension.h>
 #endif
 #include "avx512_resize_common.h"
+#include "avx512_auto_config.h"
 #include <array>
 #include <atomic>
 #include <bit>
@@ -93,6 +94,17 @@ enum OptFlags : int {
     OPT_ALL = 3,
 };
 std::atomic<int> g_opt_flags{OPT_ALL};
+
+// Per-call auto-configure master switch (rules in avx512_auto_config.h).
+// Any explicit set_min_parallel_bytes / set_opt_flags call (e.g. from the
+// tuning harness) disables it so pinned values are kept.
+static std::atomic<bool> g_auto_config_enabled{true};
+void set_auto_config_enabled(bool enabled) {
+    g_auto_config_enabled.store(enabled, std::memory_order_relaxed);
+}
+bool is_auto_config_enabled() {
+    return g_auto_config_enabled.load(std::memory_order_relaxed);
+}
 
 // ---------------------------------------------------------------------------
 // 1-D weights (mirrors ATen: area_pixel_compute_source_index,
@@ -853,6 +865,13 @@ torch::Tensor resize_u8(
     const PlanKey key{C, H_in, W_in, H_out, W_out,
                       std::bit_cast<uint64_t>(sh), std::bit_cast<uint64_t>(sw),
                       static_cast<uint8_t>(channels_last), static_cast<uint8_t>(align_corners)};
+    const auto cfg = avx512_resize::auto_configure_bilinear_u8(
+        N, H_in, W_in, H_out, W_out, channels_last);
+    if (u8bilinear::is_auto_config_enabled()) {
+        u8bilinear::g_opt_flags.store(cfg.opt_flag, std::memory_order_relaxed);
+        u8bilinear::g_min_parallel_bytes.store(cfg.min_parallel_bytes,
+                                               std::memory_order_relaxed);
+    }
     const auto plan = get_plan(key, sh, sw);
     run_plan(*plan, input.data_ptr<uint8_t>(), output.data_ptr<uint8_t>(), N);
     return output;
@@ -886,8 +905,14 @@ pybind11::dict plan_info(
     return d;
 }
 
-void set_min_parallel_bytes(int64_t bytes) { u8bilinear::g_min_parallel_bytes.store(bytes); }
-void set_opt_flags(int flags) { u8bilinear::g_opt_flags.store(flags & u8bilinear::OPT_ALL); }
+void set_min_parallel_bytes(int64_t bytes) {
+    u8bilinear::g_auto_config_enabled.store(false, std::memory_order_relaxed);
+    u8bilinear::g_min_parallel_bytes.store(bytes);
+}
+void set_opt_flags(int flags) {
+    u8bilinear::g_auto_config_enabled.store(false, std::memory_order_relaxed);
+    u8bilinear::g_opt_flags.store(flags & u8bilinear::OPT_ALL);
+}
 int get_opt_flags() { return u8bilinear::g_opt_flags.load(); }
 
 }  // namespace
@@ -909,6 +934,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "A/B switches (global): bit0 = 16-bit vertical, bit1 = 16-bit horizontal (default 3)",
           pybind11::arg("flags"));
     m.def("get_opt_flags", &get_opt_flags, "Current optimization flags");
+    m.def("set_auto_config", &u8bilinear::set_auto_config_enabled,
+          "Enable/disable the per-call auto-configure (sweeps disable it)",
+          pybind11::arg("enabled"));
     m.def("has_avx512vbmi", &avx512_resize::has_avx512vbmi, "AVX-512BW + VBMI available");
     m.def("get_version", []() { return std::string("u8-0.3.0"); });
 }

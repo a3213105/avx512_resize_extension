@@ -98,11 +98,9 @@ class AVX512ResizeExtension:
         self._original_interpolate = None
         self._original_upsample_bilinear2d = None
         self._original_resize = None
-        # uint8 family auto-configuration: apply per-shape optimised u8 options
-        # (see avx512_auto_config.h) before dispatching. Disabled during sweep
-        # tuning, so explicit set_opt_flags/set_option calls are not overwritten.
+        # uint8 family auto-configuration lives in C++ (avx512_auto_config.h);
+        # this flag only mirrors the state for introspection.
         self._u8_auto_config = True
-        self._u8_last_key = None
         # float32 interception of F.interpolate is opt-in: the f32 kernels
         # match torch's float path to ~1-3 ULP, not bit-exactly, so automatic
         # interception is off by default to avoid changing numerics silently.
@@ -361,7 +359,9 @@ class AVX512ResizeExtension:
             )
 
         if mode in ('bilinear_u8', 'bicubic_u8'):
-            self._maybe_auto_configure_u8(input, mode, size)
+            # Per-shape option configuration lives in C++
+            # (avx512_auto_config.h); explicit option setters disable it.
+            pass
         if mode == 'bilinear_u8' and _C_bilinear_u8 is not None:
             return _C_bilinear_u8.resize(input, size, align_corners)
         elif mode == 'bicubic_u8' and _C_bicubic_u8 is not None:
@@ -388,83 +388,11 @@ class AVX512ResizeExtension:
         return self._f32_intercept
 
     # ------------------------------------------------------------------
-    # uint8 family: auto-configuration + option accessors
+    # uint8 family: automatic configuration + option accessors
     # ------------------------------------------------------------------
-    def _auto_configure_bilinear_u8(self, batch, h_in, w_in, h_out, w_out, cl):
-        if _C_bilinear_u8 is None:
-            return
-        out_bytes = h_out * w_out * 3              # dominant C=3 case
-        opt_flag = 3                               # V16 | H16 (bit-exact, fastest)
-        # min_parallel_bytes threshold scales with the OpenMP pool width: the
-        # wider the pool the higher the per-call fork/join overhead, so small
-        # maps must stay serial longer (sweep: mpb=0 wins 4T large/medium but
-        # hurts small 2T; 65536 wins 8T medium; 262144 wins batch 8T).
-        import os
-        threads = int(os.environ.get('OMP_NUM_THREADS', os.cpu_count() or 1))
-        if batch > 1 or out_bytes >= 256 * 1024:
-            mpb = 0 if threads <= 2 else 65536     # large: parallelise early
-        elif out_bytes >= 64 * 1024:
-            mpb = 16384 if threads <= 4 else 65536
-        else:
-            mpb = 65536                            # favour serial for small maps
-        _C_bilinear_u8.set_opt_flags(opt_flag)
-        _C_bilinear_u8.set_min_parallel_bytes(mpb)
-
-    def _auto_configure_bicubic_u8(self, batch, h_in, w_in, h_out, w_out, cl):
-        if _C_bicubic_u8 is None:
-            return
-        max_dim = max(h_in, w_in)
-        import os
-        threads = int(os.environ.get('OMP_NUM_THREADS', os.cpu_count() or 1))
-        if max_dim < 512:
-            mwt = 32768                            # stay mostly serial
-        elif max_dim <= 1280:
-            # 8T winner is mwpt=0 more often than not; 2-4T still prefer a
-            # threshold that keeps small outputs on one worker.
-            mwt = 0 if threads >= 8 else 65536
-        else:
-            mwt = 0                                # use all threads
-        if batch > 1:
-            mwt = 0                                # batches always parallel
-        # two_phase: the runtime "auto" (~20% redo threshold) is sub-optimal.
-        # Empirically: strong downscale is fastest with the per-thread ring (0),
-        # upscale is fastest with the global two-phase (1).
-        hscale = h_out / max(1, h_in)
-        wscale = w_out / max(1, w_in)
-        if hscale < 0.6 or wscale < 0.6:
-            two_phase = 0
-        elif hscale > 1.4 or wscale > 1.4:
-            two_phase = 1
-        else:
-            two_phase = -1
-        opt = _C_bicubic_u8.set_option
-        opt('vbmi', -1)
-        opt('vnni', -1)
-        opt('window', -1)
-        opt('permute', -1)
-        opt('permute_split', -1)
-        opt('two_phase', two_phase)
-        opt('plan_cache', -1)
-        opt('min_work_per_thread', mwt)
-
-    def _maybe_auto_configure_u8(self, input, mode, size):
-        """Apply a per-shape u8 auto-config (only on shape change, so repeated
-        measured calls of the same shape incur no extra option-setting cost).
-        No-op when u8 auto-config is disabled (e.g. during option swee tuning).
-        """
-        if not self._u8_auto_config or mode not in ('bilinear_u8', 'bicubic_u8'):
-            return
-        n, c, h_in, w_in = input.size(0), input.size(1), input.size(2), input.size(3)
-        h_out, w_out = (size, size) if isinstance(size, int) else size
-        cl = input.is_contiguous(memory_format=torch.channels_last)
-        key = (mode, n, c, h_in, w_in, h_out, w_out, cl)
-        if key == self._u8_last_key:
-            return
-        self._u8_last_key = key
-        if mode == 'bilinear_u8':
-            self._auto_configure_bilinear_u8(n, h_in, w_in, h_out, w_out, cl)
-        else:
-            self._auto_configure_bicubic_u8(n, h_in, w_in, h_out, w_out, cl)
+    # Per-shape u8 option configuration lives in C++ (avx512_auto_config.h):
+    # each u8 module applies its rules at dispatch time unless auto-config is
+    # disabled or the option was pinned explicitly.
 
     # Explicit u8 option setters (used by find_optimal / A-B sweeps, and by
     # apps that want to override the auto-configured values).
@@ -511,10 +439,15 @@ class AVX512ResizeExtension:
                                         channels_last, False)
 
     def set_u8_auto_config(self, enabled: bool) -> None:
-        """Enable/disable automatic u8 option configuration.
+        """Enable/disable the C++ per-shape u8 auto-config (avx512_auto_config.h).
         Disable before running option sweeps so explicit settings are kept."""
         self._u8_auto_config = bool(enabled)
-        self._u8_last_key = None
+        for ext in (_C_bilinear_u8, _C_bicubic_u8):
+            if ext is not None:
+                try:
+                    ext.set_auto_config(bool(enabled))
+                except AttributeError:
+                    pass
 
     def get_version(self) -> str:
         """Get the extension version."""
@@ -690,14 +623,17 @@ def print_auto_config_info() -> None:
 # uint8 family public API (bilinear_u8 / bicubic_u8 option controls)
 # ======================================================================
 def set_u8_auto_config(enabled: bool = True) -> None:
-    """Enable/disable a per-shape auto-configuration of the u8 option sets.
+    """Enable/disable the C++ per-shape u8 auto-config (avx512_auto_config.h).
 
-    When enabled (default), the extension applies the optimised u8 optimisation
-    flags for a given shape before dispatching resize. Disable this while running
-    option sweeps (e.g. find_optimal_config.py) so explicit set_opt_flags / 
-    set_option calls are not overwritten by the auto-config.
+    Disable while running option sweeps (e.g. find_optimal_config.py) so
+    explicit set_opt_flags / set_option calls are not overwritten.
     """
-    _extension.set_u8_auto_config(enabled)
+    for ext in (_C_bilinear_u8, _C_bicubic_u8):
+        if ext is not None:
+            try:
+                ext.set_auto_config(bool(enabled))
+            except AttributeError:
+                pass
 
 
 def set_u8_bilinear_flags(flags: int) -> None:

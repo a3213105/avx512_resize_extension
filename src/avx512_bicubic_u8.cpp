@@ -48,6 +48,7 @@
 #include <torch/extension.h>
 #endif
 #include "avx512_resize_common.h"
+#include "avx512_auto_config.h"
 
 #include <algorithm>
 #include <array>
@@ -58,6 +59,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <atomic>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -578,6 +580,34 @@ U8K_TARGET static void vertical(const uint8_t* r0, const uint8_t* r1, const uint
 
 namespace bicubic_u8 {
 
+// Per-call auto-configure master switch (rules in avx512_auto_config.h).
+// Any explicit set_option call (e.g. from the tuning harness) disables it so
+// pinned values are kept.
+static std::atomic<bool> g_auto_config_enabled{true};
+void set_auto_config_enabled(bool enabled) {
+    g_auto_config_enabled.store(enabled, std::memory_order_relaxed);
+}
+bool is_auto_config_enabled() {
+    return g_auto_config_enabled.load(std::memory_order_relaxed);
+}
+
+// Apply the central rules for one geometry to g_opt (must hold no locks;
+// called single-threaded at dispatch time).
+static void auto_configure_u8_bicubic(
+    int64_t batch, int64_t channels, int64_t h_in, int64_t w_in,
+    int64_t h_out, int64_t w_out, bool channels_last) {
+    const auto cfg = avx512_resize::auto_configure_bicubic_u8(
+        batch, h_in, w_in, h_out, w_out, channels_last);
+    g_opt.vbmi = cfg.vbmi;
+    g_opt.vnni = cfg.vnni;
+    g_opt.window = cfg.window;
+    g_opt.permute = cfg.permute;
+    g_opt.permute_split = cfg.permute_split;
+    g_opt.two_phase = cfg.two_phase;
+    g_opt.plan_cache = cfg.plan_cache;
+    g_opt.min_work_per_thread = cfg.min_work_per_thread;
+}
+
 static std::shared_ptr<const Plan> build_plan(
     const std::array<int64_t, 13>& key, int64_t channels, bool channels_last,
     int64_t height_in, int64_t width_in, int64_t height_out, int64_t width_out,
@@ -921,6 +951,12 @@ void bicubic_resize_u8(
 }
 
 bool set_option(const std::string& name, int value) {
+    if (name == "auto_config") {
+        g_auto_config_enabled.store(value != 0, std::memory_order_relaxed);
+        return true;
+    }
+    // Any explicit option pin disables the auto-config (tuning harnesses).
+    g_auto_config_enabled.store(false, std::memory_order_relaxed);
     if (name == "vbmi") g_opt.vbmi = value;
     else if (name == "vnni") g_opt.vnni = value;
     else if (name == "window") g_opt.window = value;
@@ -982,6 +1018,9 @@ torch::Tensor avx512_bicubic_u8_resize(
         input.is_contiguous(torch::MemoryFormat::ChannelsLast);
     TORCH_CHECK(is_channels_last || input.is_contiguous(),
                 "Input must be contiguous NCHW or channels-last");
+    if (bicubic_u8::is_auto_config_enabled())
+        bicubic_u8::auto_configure_u8_bicubic(
+            N, C, H_in, W_in, H_out, W_out, is_channels_last);
     torch::Tensor output = is_channels_last
         ? torch::empty({N, C, H_out, W_out}, input.options(), torch::MemoryFormat::ChannelsLast)
         : torch::empty({N, C, H_out, W_out}, input.options());
@@ -1011,8 +1050,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "AVX-512 uint8 bicubic resize (antialias=False), bit-exact with torch",
           py::arg("input"), py::arg("output_size"), py::arg("align_corners"));
     m.def("set_option", &bicubic_u8::set_option,
-          "vbmi | vnni | window | permute | permute_split | two_phase | plan_cache | min_work_per_thread",
+          "vbmi | vnni | window | permute | permute_split | two_phase | plan_cache | min_work_per_thread | auto_config",
           py::arg("name"), py::arg("value"));
+    m.def("set_auto_config", &bicubic_u8::set_auto_config_enabled,
+          "Enable/disable the per-call auto-configure (sweeps disable it)",
+          py::arg("enabled"));
     m.def("describe", &bicubic_u8::describe, "Code paths chosen for a geometry",
           py::arg("channels"), py::arg("channels_last"), py::arg("height_in"), py::arg("width_in"),
           py::arg("height_out"), py::arg("width_out"), py::arg("align_corners"));
