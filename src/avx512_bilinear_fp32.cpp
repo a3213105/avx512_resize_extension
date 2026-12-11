@@ -667,10 +667,10 @@ torch::Tensor avx512_bilinear_resize(
     std::optional<double> scales_h,
     std::optional<double> scales_w,
     int rgb_path) {
-    if (!avx512_resize::has_avx512bw()) {
+    if (!avx512_resize::has_avx512bw() || !avx512_resize::has_avx512vbmi()) {
         throw std::runtime_error(
-            "AVX512BW is not available on this CPU or OS. "
-            "This extension requires AVX-512BW hardware support and OS support for AVX-512 state saving. "
+            "AVX-512BW/VBMI is not available on this CPU or OS. "
+            "This extension requires AVX-512BW + AVX-512VBMI hardware support. "
             "Falling back to PyTorch's default implementation.");
     }
     TORCH_CHECK(input.dim() == 4, "Input tensor must be 4D (NCHW or NHWC)");

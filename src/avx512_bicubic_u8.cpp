@@ -618,7 +618,7 @@ static std::shared_ptr<const Plan> build_plan(
     p.height_out = height_out;
     p.in_row = width_in * p.ce;
     p.out_row = width_out * p.ce;
-    p.vbmi = opt.vbmi != 0 && avx512_resize::has_avx512vbmi();
+    p.vbmi = opt.vbmi != 0;   // VBMI is a hard entry requirement
     p.vnni = opt.vnni != 0 && avx512_resize::has_avx512vnni();
     if (p.vbmi && p.vnni) { p.horizontal = k_vbmi_vnni::horizontal; p.vertical = k_vbmi_vnni::vertical; }
     else if (p.vbmi) { p.horizontal = k_vbmi::horizontal; p.vertical = k_vbmi::vertical; }
@@ -1015,9 +1015,9 @@ namespace {
 
 torch::Tensor avx512_bicubic_u8_resize(
     const torch::Tensor& input, torch::IntArrayRef output_size, bool align_corners) {
-    if (!avx512_resize::has_avx512bw()) {
+    if (!avx512_resize::has_avx512bw() || !avx512_resize::has_avx512vbmi()) {
         throw std::runtime_error(
-            "AVX512BW is not available on this CPU or OS. "
+            "AVX-512BW/VBMI is not available on this CPU or OS. "
             "Falling back to PyTorch's default implementation.");
     }
     TORCH_CHECK(input.dim() == 4, "Input tensor must be 4D (NCHW or NHWC)");

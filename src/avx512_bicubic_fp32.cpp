@@ -260,9 +260,9 @@ static std::shared_ptr<const Plan> build_plan(
     p.width_in = width_in;
     p.width_out = width_out;
     p.row_work = width_out * p.ce;
-    // NOTE 1.0: vbmi / nhwc_fast knobs removed — both were always-on under
-    // auto-config; the VBMI paths are gated only by the CPUID check here.
-    const bool vbmi = avx512_resize::has_avx512vbmi();
+    // NOTE 1.0: VBMI is a hard requirement (checked at entry), so the
+    // VBMI paths are unconditionally selected here.
+    const bool vbmi = true;
 
     switch (p.ce) {
         case 1: p.path = HPath::Rgba; break;
@@ -1038,10 +1038,10 @@ torch::Tensor avx512_bicubic_resize(
     const torch::Tensor& input,
     torch::IntArrayRef output_size,
     bool align_corners) {
-    if (!avx512_resize::has_avx512bw()) {
+    if (!avx512_resize::has_avx512bw() || !avx512_resize::has_avx512vbmi()) {
         throw std::runtime_error(
-            "AVX512BW is not available on this CPU or OS. "
-            "This extension requires AVX-512BW hardware support and OS support for AVX-512 state saving. "
+            "AVX-512BW/VBMI is not available on this CPU or OS. "
+            "This extension requires AVX-512BW + AVX-512VBMI hardware support. "
             "Falling back to PyTorch's default implementation.");
     }
     TORCH_CHECK(input.dim() == 4, "Input tensor must be 4D (NCHW or NHWC)");
