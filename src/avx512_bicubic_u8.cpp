@@ -34,7 +34,8 @@
  *   parameter. The kernel section below (between the BICUBIC_U8_KERNEL_PASS
  *   guards) is therefore compiled four times by having this file include
  *   itself, each time with a different namespace / target / feature macros:
- *     k_base (AVX512BW), k_vbmi, k_vnni, k_vbmi_vnni.
+ *     k_vbmi_vnni (the only instantiations; BW+VBMI+VNNI are hard entry
+ *     requirements).
  *   build_plan() picks one at run time from CPUID and the options, so a CPU
  *   without VBMI/VNNI never executes those instructions. No -march is needed.
  */
@@ -533,36 +534,6 @@ U8K_TARGET static void vertical(const uint8_t* r0, const uint8_t* r1, const uint
 
 #define BICUBIC_U8_KERNEL_PASS
 
-#define U8K_NS k_base
-#define U8K_TARGET U8_TARGET_BASE
-#define U8K_VBMI 0
-#define U8K_VNNI 0
-#include BICUBIC_U8_SELF
-#undef U8K_NS
-#undef U8K_TARGET
-#undef U8K_VBMI
-#undef U8K_VNNI
-
-#define U8K_NS k_vbmi
-#define U8K_TARGET U8_TARGET_VBMI
-#define U8K_VBMI 1
-#define U8K_VNNI 0
-#include BICUBIC_U8_SELF
-#undef U8K_NS
-#undef U8K_TARGET
-#undef U8K_VBMI
-#undef U8K_VNNI
-
-#define U8K_NS k_vnni
-#define U8K_TARGET U8_TARGET_VNNI
-#define U8K_VBMI 0
-#define U8K_VNNI 1
-#include BICUBIC_U8_SELF
-#undef U8K_NS
-#undef U8K_TARGET
-#undef U8K_VBMI
-#undef U8K_VNNI
-
 #define U8K_NS k_vbmi_vnni
 #define U8K_TARGET U8_TARGET_VBMI_VNNI
 #define U8K_VBMI 1
@@ -618,12 +589,11 @@ static std::shared_ptr<const Plan> build_plan(
     p.height_out = height_out;
     p.in_row = width_in * p.ce;
     p.out_row = width_out * p.ce;
-    p.vbmi = opt.vbmi != 0;   // VBMI is a hard entry requirement
-    p.vnni = opt.vnni != 0 && avx512_resize::has_avx512vnni();
-    if (p.vbmi && p.vnni) { p.horizontal = k_vbmi_vnni::horizontal; p.vertical = k_vbmi_vnni::vertical; }
-    else if (p.vbmi) { p.horizontal = k_vbmi::horizontal; p.vertical = k_vbmi::vertical; }
-    else if (p.vnni) { p.horizontal = k_vnni::horizontal; p.vertical = k_vnni::vertical; }
-    else { p.horizontal = k_base::horizontal; p.vertical = k_base::vertical; }
+    // VBMI + VNNI are hard entry requirements: the k_vbmi_vnni pass is the
+    // only compiled variant (k_base / k_vbmi / k_vnni instantiations removed).
+    p.vbmi = true; p.vnni = true;
+    p.horizontal = k_vbmi_vnni::horizontal;
+    p.vertical = k_vbmi_vnni::vertical;
 
     if (width_in != width_out) {
         const AxisTable ax = build_axis(width_in, width_out, align_corners);
@@ -1015,9 +985,10 @@ namespace {
 
 torch::Tensor avx512_bicubic_u8_resize(
     const torch::Tensor& input, torch::IntArrayRef output_size, bool align_corners) {
-    if (!avx512_resize::has_avx512bw() || !avx512_resize::has_avx512vbmi()) {
+    if (!avx512_resize::has_avx512bw() || !avx512_resize::has_avx512vbmi() ||
+        !avx512_resize::has_avx512vnni()) {
         throw std::runtime_error(
-            "AVX-512BW/VBMI is not available on this CPU or OS. "
+            "AVX-512BW/VBMI/VNNI is not available on this CPU or OS. "
             "Falling back to PyTorch's default implementation.");
     }
     TORCH_CHECK(input.dim() == 4, "Input tensor must be 4D (NCHW or NHWC)");

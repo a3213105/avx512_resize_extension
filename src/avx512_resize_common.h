@@ -56,7 +56,11 @@ inline bool detect_avx512vnni() {
     if (!detect_avx512bw()) return false;
     unsigned int eax, ebx, ecx, edx;
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
-    return (ebx & (1u << 4)) != 0;  // AVX512_VNNI
+    // NOTE 1.0: AVX512-VNNI is CPUID.(EAX=7,ECX=0):EDX[4] (Intel SDM vol 2).
+    // The old code tested EBX[4] = AVX512_4VNNIW (a different, older ISA),
+    // which made every VNNI-capable CPU report false.
+    (void)ebx;
+    return (edx & (1u << 4)) != 0;  // AVX512_VNNI
 }
 
 }  // namespace detail
