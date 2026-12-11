@@ -231,7 +231,6 @@ inline BilinearF32Config auto_configure_bilinear_f32(
 //   1 A/B measured it neutral); nhwc_fast is the VBMI-aware runtime decision.
 // ---------------------------------------------------------------------------
 struct BicubicF32Config {
-    int pad_lines = -1;
     bool tile_pixels = false;   // true: 128-px column tiles, false: full row
 };
 
@@ -255,18 +254,14 @@ inline BicubicF32Config auto_configure_bicubic_f32(
     // batch: N > 1 -> 0 (split as fine as possible), N == 1 -> 32768-byte
     // chunks (stay mostly serial on a single worker).
     if (is_batch) {
-        cfg.pad_lines = 0;
         cfg.tile_pixels = true;
     } else if (is_small) {
-        cfg.pad_lines = 0;
         cfg.tile_pixels = false;
     } else if (is_medium) {
-        cfg.pad_lines = is_channels_last ? -1 : (downscale ? 1 : 0);
         cfg.tile_pixels = !downscale && (is_channels_last || mt);
     } else {
         // Large: heavy downscale (video/photo) vs upscale/1:1
         // (+ tile=128 once the pool is wide).
-        cfg.pad_lines = -1;
         cfg.tile_pixels = !downscale && mt;
     }
     return cfg;
