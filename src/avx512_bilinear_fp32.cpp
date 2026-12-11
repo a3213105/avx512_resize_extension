@@ -691,12 +691,12 @@ torch::Tensor avx512_bilinear_resize(
     int64_t W_out = output_size[1];
     TORCH_CHECK(H_in > 0 && W_in > 0 && H_out > 0 && W_out > 0,
                 "Input and output spatial dimensions must be positive");
-    bool both_axes = (H_in != H_out) && (W_in != W_out);
-    if (!both_axes) {
-        throw std::runtime_error(
-            "AVX512BW optimization requires both spatial axes to be resized. "
-            "Falling back to PyTorch's default implementation.");
-    }
+    // Single-axis resize (H_in == H_out or W_in == W_out) is supported: the
+    // scale becomes exactly 1.0, every source index lands on its own pixel
+    // with tap weight 0.0, so the plan degenerates to a row-wise copy and
+    // stays bit-exact vs torch (which is also the identity there). The
+    // former "requires both spatial axes" guard rejected these geometries;
+    // detection-style same-width crops need them.
     if (C < 1 || C > 4) {
         throw std::runtime_error(
             "AVX512BW optimization supports 1-4 channels. "
