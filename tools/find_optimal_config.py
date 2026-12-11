@@ -227,9 +227,17 @@ MT_ONLY_DEFAULTS = {
 
 
 def _combo_label(entry):
-    """(option_name, option_value) columns for a sweep entry."""
+    """(option_name, option_value) columns for a sweep entry.
+
+    Single-pair entries keep the raw value (the summary composes
+    "name=value" once from both columns); multi-pair combos already need
+    the name embedded, so their value is a "n=v,n=v" list.
+    """
     if entry == ("default", None):
         return "default", ""
+    if len(entry) == 1:
+        n, v = entry[0]
+        return n, str(v)
     return ("+".join(name for name, _ in entry),
             ",".join(f"{n}={v}" for n, v in entry))
 

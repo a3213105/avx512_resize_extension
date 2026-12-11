@@ -270,7 +270,7 @@ for t in $THREADS; do
     # Merge into the run CSV (single sequential writer). The existing CSV
     # (previous waves) MUST be carried over: replacing it with only this
     # wave's rows would silently drop every earlier thread count (P0).
-    local merge_fail=0
+    merge_fail=0
     : > "$CSV_OUT.tmp"
     if [[ -s "$CSV_OUT" ]]; then
         cat "$CSV_OUT" >> "$CSV_OUT.tmp"   # keep previous waves (incl. header)
