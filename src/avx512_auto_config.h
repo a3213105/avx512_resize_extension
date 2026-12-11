@@ -235,9 +235,7 @@ inline BilinearF32Config auto_configure_bilinear_f32(
 // ---------------------------------------------------------------------------
 struct BicubicF32Config {
     int vbmi = 1;
-    int pack64 = -1;
     int pad_lines = -1;
-    int plan_cache = -1;
     int tile_pixels = 0;
     int min_work_per_thread = 32768;
     int nhwc_fast = -1;
@@ -271,31 +269,29 @@ inline BicubicF32Config auto_configure_bicubic_f32(
     if (is_batch) {
         // Batch (N > 1): always parallelise; vbmi+pack64 win at 8T on both
         // the upscale and downscale batch cases.
-        cfg.vbmi = 1; cfg.pack64 = 1; cfg.pad_lines = 0;
-        cfg.plan_cache = 1; cfg.tile_pixels = 128;
+        cfg.vbmi = 1; cfg.pad_lines = 0;
+        cfg.tile_pixels = 128;
         cfg.min_work_per_thread = 0;
     } else if (is_small) {
-        // Small: cheap plan_cache reuse helps; vbmi=1 for the up/1:1 cases.
-        cfg.vbmi = 1; cfg.pack64 = -1; cfg.pad_lines = 0;
-        cfg.plan_cache = 1; cfg.tile_pixels = 0;
+        // Small: vbmi=1 for the up/1:1 cases; plan cache always on.
+        cfg.vbmi = 1; cfg.pad_lines = 0;
+        cfg.tile_pixels = 0;
         cfg.min_work_per_thread = mwt;
     } else if (is_medium) {
         // Medium: vbmi=1 on the 1:1/upscale family; plan_cache + pad_lines=1
         // and full parallelism on the downscale family.
-        cfg.vbmi = 1; cfg.pack64 = -1;
+        cfg.vbmi = 1;
         cfg.pad_lines = is_channels_last ? -1 : (downscale ? 1 : 0);
-        cfg.plan_cache = mt ? 1 : -1;
         cfg.tile_pixels = !downscale && (is_channels_last || mt) ? 128 : 0;
         cfg.min_work_per_thread = mwt;
     } else {
-        // Large: heavy downscale (video/photo) is dominated by plan_cache;
-        // upscale/1:1 by vbmi + pack64 (+ tile=128 once the pool is wide).
+        // Large: heavy downscale (video/photo); upscale/1:1 by vbmi
+        // (+ tile=128 once the pool is wide). Plan cache always on.
         if (downscale) {
-            cfg.vbmi = 1; cfg.pack64 = -1; cfg.pad_lines = -1;
-            cfg.plan_cache = 1; cfg.tile_pixels = 0;
+            cfg.vbmi = 1; cfg.pad_lines = -1;
+            cfg.tile_pixels = 0;
         } else {
-            cfg.vbmi = 1; cfg.pack64 = 1; cfg.pad_lines = -1;
-            cfg.plan_cache = mt ? 1 : -1;   // sweep: 18/34 wins at 8T
+            cfg.vbmi = 1; cfg.pad_lines = -1;
             cfg.tile_pixels = mt ? 128 : 0;
         }
         cfg.min_work_per_thread = mwt;

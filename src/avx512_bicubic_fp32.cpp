@@ -71,20 +71,13 @@ static constexpr int64_t C3_HALF_SPAN = 32;
 // ---------------------------------------------------------------------------
 struct Options {
     int vbmi = -1;          // use VBMI paths (RGB vpermb, C=2 pixel gather) if CPU supports
-    int pack64 = -1;        // 64-wide vertical store
     int pad_lines = -1;     // odd-cache-line strides
-    int plan_cache = -1;    // reuse tables across calls
-    int tile_pixels = 0;    // column tile width in pixels (multiple of 64); 0 = full row
+    int tile_pixels = 0;    // column tile width in pixels; 0 = full row, 128 = tiles
     int min_work_per_thread = 32768;  // output bytes; 0 = always use all threads
     int nhwc_fast = -1;     // FP32 NHWC C=2/3/4 fast horizontal paths
     // Measured on the dev host (GNR XEON, 2026-12-10): replacing mode-0 gathers
     // with half-window permutex2var loads is latency-neutral end-to-end (0.99x
     // - 1.01x, H-only pass isolated), so the split path ships OFF by default
-    // NOTE 1.0: the split-window path was deleted (dead under auto-config,
-    // sweep-neutral); the knob remains only so set_option("c3_split", ...)
-    // doesn't fail — it no longer changes any code path.
-    int c3_split = 0;       // C=3: split mode-0 chunks into two 8-lane halves, each
-                            // with its own window (span <= 32) instead of 4 gathers
     int dmr_apx = 0;
     int dmr_prefetchrst2 = 0;
     int dmr_movrs = 0;
@@ -437,7 +430,7 @@ static std::shared_ptr<const Plan> get_plan(
     const Options opt = opt_snapshot();   // one consistent snapshot per call
     const std::array<int64_t, 12> key = {
         channels, channels_last, height_in, width_in, height_out, width_out, align_corners,
-        opt.vbmi, opt.pad_lines, opt.tile_pixels, opt.nhwc_fast, opt.c3_split};
+        opt.vbmi, opt.pad_lines, opt.tile_pixels, opt.nhwc_fast};
     // Plan cache is always on under auto-config (config pins 1 or -1; the
     // no-cache path was only reachable by ablation, never by default).
     static std::mutex mu;
@@ -1012,13 +1005,10 @@ DMR_APX_ATTR static void bicubic_resize_driver_apx(
 bool set_option(const std::string& name, int value) {
     Options o = opt_snapshot();
     if (name == "vbmi") o.vbmi = value;
-    else if (name == "pack64") o.pack64 = value;
     else if (name == "pad_lines") o.pad_lines = value;
-    else if (name == "plan_cache") o.plan_cache = value;
     else if (name == "tile_pixels") o.tile_pixels = value;
     else if (name == "min_work_per_thread") o.min_work_per_thread = value;
     else if (name == "nhwc_fast") o.nhwc_fast = value;
-    else if (name == "c3_split") o.c3_split = value;
     else if (name == "dmr_apx") o.dmr_apx = value;
     else if (name == "dmr_prefetchrst2") o.dmr_prefetchrst2 = value;
     else if (name == "dmr_movrs") o.dmr_movrs = value;
@@ -1047,8 +1037,8 @@ static void auto_configure_bicubic_optimization(
     const auto cfg = avx512_resize::auto_configure_bicubic_f32(
         batch_size, h_in, w_in, h_out, w_out, is_channels_last);
     bicubic::Options o = bicubic::opt_snapshot();
-    o.vbmi = cfg.vbmi; o.pack64 = cfg.pack64; o.pad_lines = cfg.pad_lines;
-    o.plan_cache = cfg.plan_cache; o.tile_pixels = cfg.tile_pixels;
+    o.vbmi = cfg.vbmi; o.pad_lines = cfg.pad_lines;
+    o.tile_pixels = cfg.tile_pixels;
     o.min_work_per_thread = cfg.min_work_per_thread; o.nhwc_fast = cfg.nhwc_fast;
     bicubic::opt_store(o);
 }
@@ -1138,7 +1128,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "AVX-512BW optimized bicubic resize for float32 tensors",
           py::arg("input"), py::arg("output_size"), py::arg("align_corners"));
     m.def("set_option", &bicubic::set_option,
-          "Ablation: vbmi | pack64 | pad_lines | plan_cache | tile_pixels | min_work_per_thread | nhwc_fast | c3_split | dmr_apx | dmr_prefetchrst2 | dmr_movrs | auto_config",
+          "Ablation: vbmi | pad_lines | tile_pixels | min_work_per_thread | nhwc_fast | dmr_apx | dmr_prefetchrst2 | dmr_movrs | auto_config",
           py::arg("name"), py::arg("value"));
     m.def("set_auto_config", &bicubic::set_auto_config_enabled,
           "Enable/disable the per-call auto-configure (sweeps disable it)",
