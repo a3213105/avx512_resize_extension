@@ -1179,7 +1179,7 @@ torch::Tensor avx512_bicubic_resize_py(
 
 bool check_avx512bw() { return avx512_resize::has_avx512bw(); }
 
-std::string get_version() { return "0.5.1-fp32-dmr-experimental"; }
+std::string get_version() { return "1.0.0-fp32-dmr-experimental"; }
 
 std::string get_build_info() {
     std::string info = "PyTorch Resize AVX-512 Extension (Bicubic) v0.5.0-fp32\n";

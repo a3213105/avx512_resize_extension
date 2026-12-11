@@ -1050,7 +1050,7 @@ torch::Tensor avx512_bicubic_u8_resize(
 }
 
 bool check_avx512bw() { return avx512_resize::has_avx512bw(); }
-std::string get_version() { return "0.2.1-u8-torch-exact"; }
+std::string get_version() { return "1.0.0-u8-torch-exact"; }
 std::string get_build_info() {
     std::string info = "PyTorch Resize AVX-512 Extension (Bicubic, uint8 fixed-point, torch-exact) v0.2.1\n";
     info += std::string("AVX512-VBMI: ") + (avx512_resize::has_avx512vbmi() ? "yes" : "no") + "\n";

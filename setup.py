@@ -31,7 +31,7 @@ from torch.utils.cpp_extension import BuildExtension, CppExtension
 # Package metadata
 DISTRIBUTION_NAME = "pytorch-resize-avx512-extension"
 PYTHON_PACKAGE_NAME = "avx512_resize_extension"
-VERSION = "0.3.0"
+VERSION = "1.0.0"
 DESCRIPTION = "AVX-512 Bilinear and Bicubic resize kernels for PyTorch uint8 tensors"
 LONG_DESCRIPTION = Path(__file__).parent.joinpath("README.md").read_text(encoding="utf-8")
 LONG_DESCRIPTION_CONTENT_TYPE = "text/markdown"

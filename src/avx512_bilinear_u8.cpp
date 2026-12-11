@@ -1072,6 +1072,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Enable/disable the per-call auto-configure (sweeps disable it)",
           pybind11::arg("enabled"));
     m.def("has_avx512vbmi", &avx512_resize::has_avx512vbmi, "AVX-512BW + VBMI available");
-    m.def("get_version", []() { return std::string("u8-0.3.0"); });
+    m.def("get_version", []() { return std::string("u8-1.0.0"); });
 }
 #endif

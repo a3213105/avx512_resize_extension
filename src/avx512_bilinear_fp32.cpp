@@ -794,7 +794,7 @@ int64_t get_min_work_per_thread() {
     return g_min_work_per_thread.load(std::memory_order_relaxed);
 }
 
-std::string get_version() { return "0.6.0-fp32-nhwc"; }
+std::string get_version() { return "1.0.0-fp32-nhwc"; }
 
 std::string get_build_info() {
     std::string info = "PyTorch Resize AVX-512 Extension (Bilinear) v0.6.0-fp32\n";
