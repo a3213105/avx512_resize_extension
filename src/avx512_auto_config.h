@@ -118,7 +118,11 @@ inline BilinearU8Config auto_configure_bilinear_u8(
     }    // Calibrated 64T sweeps with the gather-weighted work estimate: capping
     // the fork at 64K bytes-equivalent per thread wins up to 1.6x on medium
     // geometries and never regresses >5%; narrow pools keep the full fork.
-    cfg.min_work_per_thread = threads <= 4 ? 0 : 65536;    return cfg;
+    // 12-11 sweep update (threads 1-16): at T>=8 the video/small families win
+    // mwpt=0 outright (video_720p_to_224 2.8x at 8T vs the 65536 cap), so the
+    // cap only remains on the 4-16 middle band.
+    cfg.min_work_per_thread = threads <= 4 ? 0 : (threads < 8 ? 65536 : 0);
+    return cfg;
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +174,11 @@ inline BicubicU8Config auto_configure_bicubic_u8(
     if (batch_size > 1) {
         cfg.min_work_per_thread = 0;                            // batches always parallel
     } else if (max_dim < 512) {
-        cfg.min_work_per_thread = 32768;                        // stay mostly serial
+        // Small: the 12-11 sweep (threads 1-16, results/optimal_config_20261211
+        // _035422) showed the wide pools no longer pay the 32K threshold here —
+        // small_64_nchw wins mwpt=0 by 2.2x at 8T/16T, and 32K still won at
+        // T2-4, so only the narrow pools keep it.
+        cfg.min_work_per_thread = threads >= 8 ? 0 : 32768;
     } else if (max_dim <= 1280) {
         cfg.min_work_per_thread = threads >= 8 ? 0 : 65536;     // 8T winner is 0; 2-4T threshold
     } else {
@@ -253,6 +261,11 @@ inline BicubicF32Config auto_configure_bicubic_f32(
     // min_work_per_thread: 0 = split as fine as possible (best once the pool
     // is actually parallel); otherwise keep work chunks large to stay mostly
     // serial on a single worker (sweep: 4T winner is 32768 on 22/34, 8T is 0).
+    // NOTE 12-11: a direct taskset-pinned A/B on small_64_nchw@T4 did NOT
+    // reproduce the sweep's mwpt=0-at-T4 win there (32768=0.0125ms <= mwpt=0
+    // =0.0129ms while the sweep combo row claimed 2.5x over default), so the
+    // T4 band stays at 32768 — that cell's sweep attribution is suspect
+    // (run-order/interference); revisit with a dedicated A/B before changing.
     const int64_t mwt = threads >= 8 ? 0 : 32768;
 
     if (is_batch) {
