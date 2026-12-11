@@ -140,15 +140,12 @@ inline BilinearU8Config auto_configure_bilinear_u8(
 //                           driver decides at runtime, stays -1 unless the
 //                           geometry pins two_phase = 0.
 // ---------------------------------------------------------------------------
+// NOTE 1.0: vbmi / vnni became hard entry requirements (removed), and
+// window / permute / permute_split / compact_two_phase / plan_cache were
+// constant under auto-config — the kernel hardcodes them. Only the
+// shape-dependent two_phase and min_work_per_thread are configured here.
 struct BicubicU8Config {
-    int vbmi = -1;
-    int vnni = -1;
-    int window = -1;
-    int permute = -1;
-    int permute_split = -1;
     int two_phase = -1;
-    int compact_two_phase = -1;
-    int plan_cache = -1;
     int min_work_per_thread = 32768;
 };
 

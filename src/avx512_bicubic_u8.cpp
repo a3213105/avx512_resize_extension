@@ -89,16 +89,14 @@ namespace bicubic_u8 {
 // ---------------------------------------------------------------------------
 // Options (-1 = auto/on, 0 = off)
 // ---------------------------------------------------------------------------
+// NOTE 1.0: vbmi / vnni are hard entry requirements (BW+VBMI+VNNI checked
+// at dispatch), so their ablation knobs are gone. window / permute /
+// permute_split / compact_two_phase / plan_cache never had a zero value
+// under auto-config and are now constant in the kernel. Only two_phase
+// (auto: 0 = forced ring on strong downscale, -1 = runtime cost model)
+// and min_work_per_thread remain shape-dependent options.
 struct Options {
-    int vbmi = -1;                    // vpermb / vpermt2b paths (if the CPU has VBMI)
-    int vnni = -1;                    // vpdpwssd (if the CPU has VNNI)
-    int window = -1;                  // NHWC C>=2: 16-byte window loads (0: per-tap pixel gathers)
-    int permute = -1;                 // 1 byte/elem rows: vpermt2b instead of gather (needs VBMI)
-    int permute_split = -1;           // allow the 8+8 split permute for strong downscale
     int two_phase = -1;               // -1 auto, 0 never, 1 always (when >1 thread and both passes)
-    int compact_two_phase = -1;       // 0: two-phase tmp has all height_in rows (legacy layout),
-                                      // -1/1: only the rows_needed rows per plane (compact layout)
-    int plan_cache = -1;              // reuse tables across calls
     int min_work_per_thread = 32768;  // output bytes per thread; 0 = all threads
 };
 // Global config: stored atomically as a whole so a concurrent set_option /
@@ -203,11 +201,10 @@ using VerticalFn = void (*)(const uint8_t*, const uint8_t*, const uint8_t*, cons
                             int32_t, int32_t, unsigned, uint8_t*, int64_t);
 
 struct Plan {
-    std::array<int64_t, 13> key{};
+    std::array<int64_t, 7> key{};
     int64_t ce = 1;  // bytes per pixel within a row (NHWC: C, NCHW: 1)
     int64_t width_in = 0, width_out = 0, height_in = 0, height_out = 0;
     int64_t in_row = 0, out_row = 0;  // bytes per row
-    bool vbmi = false, vnni = false;
     HorizontalFn horizontal = nullptr;
     VerticalFn vertical = nullptr;
 
@@ -567,16 +564,13 @@ static void auto_configure_u8_bicubic(
     const auto cfg = avx512_resize::auto_configure_bicubic_u8(
         batch, h_in, w_in, h_out, w_out, channels_last);
     Options o = opt_snapshot();
-    o.vbmi = cfg.vbmi; o.vnni = cfg.vnni; o.window = cfg.window;
-    o.permute = cfg.permute; o.permute_split = cfg.permute_split;
-    o.two_phase = cfg.two_phase; o.plan_cache = cfg.plan_cache;
-    o.compact_two_phase = cfg.compact_two_phase;
+    o.two_phase = cfg.two_phase;
     o.min_work_per_thread = cfg.min_work_per_thread;
     opt_store(o);
 }
 
 static std::shared_ptr<const Plan> build_plan(
-    const std::array<int64_t, 13>& key, const Options& opt, int64_t channels, bool channels_last,
+    const std::array<int64_t, 7>& key, const Options& opt, int64_t channels, bool channels_last,
     int64_t height_in, int64_t width_in, int64_t height_out, int64_t width_out,
     bool align_corners) {
     auto plan = std::make_shared<Plan>();
@@ -591,14 +585,13 @@ static std::shared_ptr<const Plan> build_plan(
     p.out_row = width_out * p.ce;
     // VBMI + VNNI are hard entry requirements: the k_vbmi_vnni pass is the
     // only compiled variant (k_base / k_vbmi / k_vnni instantiations removed).
-    p.vbmi = true; p.vnni = true;
     p.horizontal = k_vbmi_vnni::horizontal;
     p.vertical = k_vbmi_vnni::vertical;
 
     if (width_in != width_out) {
         const AxisTable ax = build_axis(width_in, width_out, align_corners);
         p.hprec = ax.precision;
-        p.hpath = p.ce == 1 ? HPath::Single : (opt.window != 0 ? HPath::Window : HPath::Pixel);
+        p.hpath = p.ce == 1 ? HPath::Single : HPath::Window;
         p.padded_px = round_up(width_out, p.hpath == HPath::Single ? 64 : 16);
         const int64_t P = p.padded_px;
         // int32 slots: Single 3P + P (perm bytes) + P/8; Window P + 8P; Pixel 4P + 4P
@@ -625,7 +618,7 @@ static std::shared_ptr<const Plan> build_plan(
             // Permute modes. xmin is non-decreasing in x, so a group's span is
             // h_idx[last] + 4 - h_idx[first].
             p.h_mode = HMode::Gather;
-            if (p.vbmi && opt.permute != 0) {
+            {   // permute paths: VBMI is a hard entry requirement
                 auto fits = [&](int64_t group) {
                     for (int64_t b = 0; b < P; b += group) {
                         if (p.h_idx[b + group - 1] + 4 - p.h_idx[b] > 128) return false;
@@ -633,7 +626,7 @@ static std::shared_ptr<const Plan> build_plan(
                     return true;
                 };
                 if (fits(16)) p.h_mode = HMode::Perm16;
-                else if (opt.permute_split != 0 && fits(8)) p.h_mode = HMode::Perm8;
+                else if (fits(8)) p.h_mode = HMode::Perm8;   // split always allowed
             }
             if (p.h_mode != HMode::Gather) {
                 const int64_t group = p.h_mode == HMode::Perm16 ? 16 : 8;
@@ -730,14 +723,8 @@ static std::shared_ptr<const Plan> get_plan(
     int64_t channels, bool channels_last, int64_t height_in, int64_t width_in,
     int64_t height_out, int64_t width_out, bool align_corners) {
     const Options opt = opt_snapshot();   // one consistent snapshot per call
-    const std::array<int64_t, 13> key = {
-        channels, channels_last, height_in, width_in, height_out, width_out, align_corners,
-        opt.vbmi != 0, opt.vnni != 0, opt.window != 0, opt.permute != 0,
-        opt.permute_split != 0, 0};
-    if (opt.plan_cache == 0) {
-        return build_plan(key, opt, channels, channels_last, height_in, width_in,
-                          height_out, width_out, align_corners);
-    }
+    const std::array<int64_t, 7> key = {
+        channels, channels_last, height_in, width_in, height_out, width_out, align_corners};
     static std::mutex mu;
     static std::vector<std::shared_ptr<const Plan>> mru;
     {
@@ -849,7 +836,7 @@ void bicubic_resize_u8(
 
     if (two_phase) {
         static thread_local AlignedBuffer shared;  // owned by the calling thread
-        const bool compact = opt_snapshot().compact_two_phase != 0;
+        const bool compact = true;   // legacy all-height_in layout never engaged under auto-config
         const int64_t per_plane = static_cast<int64_t>(p.rows_needed.size());
         // Compact layout: one tmp row per rows_needed entry; legacy layout: one
         // row per input row (indexed by plane * height_in + source row).
@@ -945,14 +932,7 @@ bool set_option(const std::string& name, int value) {
     // Any explicit option pin disables the auto-config (tuning harnesses).
     g_auto_config_enabled.store(false, std::memory_order_relaxed);
     Options o = opt_snapshot();
-    if (name == "vbmi") o.vbmi = value;
-    else if (name == "vnni") o.vnni = value;
-    else if (name == "window") o.window = value;
-    else if (name == "permute") o.permute = value;
-    else if (name == "permute_split") o.permute_split = value;
-    else if (name == "two_phase") o.two_phase = value;
-    else if (name == "compact_two_phase") o.compact_two_phase = value;
-    else if (name == "plan_cache") o.plan_cache = value;
+    if (name == "two_phase") o.two_phase = value;
     else if (name == "min_work_per_thread") o.min_work_per_thread = value;
     else return false;
     opt_store(o);
@@ -964,7 +944,7 @@ std::string describe(int64_t channels, bool channels_last, int64_t height_in, in
                      int64_t height_out, int64_t width_out, bool align_corners) {
     const auto p = get_plan(channels, channels_last, height_in, width_in, height_out, width_out, align_corners);
     std::string s = "isa=";
-    s += p->vbmi && p->vnni ? "vbmi+vnni" : p->vbmi ? "vbmi" : p->vnni ? "vnni" : "base";
+    s += "vbmi+vnni";   // hard entry requirements
     s += " h=";
     switch (p->hpath) {
         case HPath::None: s += "none"; break;
@@ -1041,7 +1021,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "AVX-512 uint8 bicubic resize (antialias=False), bit-exact with torch",
           py::arg("input"), py::arg("output_size"), py::arg("align_corners"));
     m.def("set_option", &bicubic_u8::set_option,
-          "vbmi | vnni | window | permute | permute_split | two_phase | compact_two_phase | plan_cache | min_work_per_thread | auto_config",
+          "two_phase | min_work_per_thread | auto_config",
           py::arg("name"), py::arg("value"));
     m.def("set_auto_config", &bicubic_u8::set_auto_config_enabled,
           "Enable/disable the per-call auto-configure (sweeps disable it)",

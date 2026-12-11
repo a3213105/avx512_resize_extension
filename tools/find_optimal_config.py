@@ -6,10 +6,11 @@ u8 torch-exact family (fixed-point; bit-identical to torch's uint8 path,
 all options are pure perf switches):
     * bilinear_u8 (_C_bilinear_u8): opt_flag (V16 | H16), min_parallel_bytes,
                                    min_work_per_thread (fork-width cap)
-    * bicubic_u8  (_C_bicubic_u8):  vbmi | vnni | window | permute |
-                                   permute_split | two_phase |
-                                   compact_two_phase | plan_cache |
-                                   min_work_per_thread
+    * bicubic_u8  (_C_bicubic_u8):  two_phase |
+                                   min_work_per_thread (1.0: vbmi/vnni are
+                                   hard entry requirements; window/permute/
+                                   permute_split/compact_two_phase/
+                                   plan_cache were constant and removed)
 
 f32 family (float32 in/out, ~ULP vs torch's float path):
     * bilinear_f32 (_C_bilinear_f32): opt_flag (V16 | H16) + rgb_path
@@ -102,18 +103,10 @@ BICUBIC_U8_SINGLES = {
 }
 BICUBIC_U8_COMBOS = {
     "two_phase": (-1, 0, 1),
-    "compact_two_phase": (-1, 0, 1),
     "min_work_per_thread": (0, 32768, 65536),
 }
 BICUBIC_U8_DEFAULTS = {
-    "vbmi": -1,
-    "vnni": -1,
-    "window": -1,
-    "permute": -1,
-    "permute_split": -1,
     "two_phase": -1,
-    "compact_two_phase": -1,
-    "plan_cache": -1,
     "min_work_per_thread": 32768,
 }
 
