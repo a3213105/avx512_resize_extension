@@ -182,6 +182,14 @@ def bilinear_u8_sweep(multi_thread):
         sweep += [[("min_parallel_bytes", m)]
                   for m in (0, 16384, 65536, 262144)]
         sweep += [[("min_work_per_thread", m)] for m in (-1, 0, 65536)]
+        # Rule-space Cartesian: the header rule pins opt_flag=3 (bit-exact,
+        # never traded for speed), so the only real tuning surface is
+        # min_parallel_bytes x min_work_per_thread under that flag. 12 rows
+        # let every auto-config rule value be matched end-to-end in one row
+        # (single-knob rows cannot expose mpb x mwpt interactions).
+        sweep += [[("opt_flag", 3), ("min_parallel_bytes", p),
+                   ("min_work_per_thread", w)]
+                  for p in (0, 65536) for w in (-1, 0, 65536)]
     return sweep
 
 
@@ -205,15 +213,32 @@ def bilinear_f32_sweep(multi_thread):
     sweep += [[("fusion", v)] for v in (-1, 0, 1)]
     if multi_thread:
         sweep += [[("min_work_per_thread", m)] for m in (-1, 0, 65536)]
+        # opt_flag x mwpt Cartesian (mwpt=-1 rows already exist as the
+        # opt_flag x rgb_path combos, whose mwpt default is -1, so only
+        # mwpt in {0, 65536} is added here to avoid duplicates). This is
+        # what lets the header rule (opt_flag + mwpt band) be measured as
+        # one real row instead of composed from single-knob rows.
+        sweep += [[("opt_flag", f), ("min_work_per_thread", w)]
+                  for f in F32_OPT_FLAGS for w in (0, 65536)]
     return sweep
 
 
 def bicubic_f32_sweep(multi_thread):
-    # Full Cartesian over BICUBIC_F32_VALUES: 1944 combos per (case, threads).
+    # Full Cartesian over BICUBIC_F32_VALUES: 384 combos per (case, threads),
+    # plus single rows for the knobs kept out of the Cartesian:
+    #   c3_split (0, 1)          : measured neutral in the P0 batch-1 run;
+    #                              kept out of the 384 to avoid x2 growth
+    #   dmr_apx / dmr_prefetchrst2 (-1, 0) : never swept before (blind spot
+    #                              closed 12-11); single rows are enough to
+    #              detect any effect worth a dedicated study later.
     names = list(BICUBIC_F32_VALUES)
     combos = [list(zip(names, values))
               for values in itertools.product(*BICUBIC_F32_VALUES.values())]
-    return [("default", None)] + combos
+    sweep = [("default", None)] + combos
+    sweep += [[("c3_split", v)] for v in (0, 1)]
+    sweep += [[("dmr_apx", v)] for v in (-1, 0)]
+    sweep += [[("dmr_prefetchrst2", v)] for v in (-1, 0)]
+    return sweep
 
 
 MT_ONLY_DEFAULTS = {
