@@ -84,7 +84,6 @@ std::atomic<int64_t> g_min_work_per_thread{-1};
 // 16-element halves span > 128 B, ": GATHER) can still fit four ~8-element
 // quarters in <= 64 B windows each. 1 = on, 0 = off (default: measured
 // neutral-to-negative on GNR, so OFF like P0-2's c3_split; kept for A/B).
-std::atomic<int> g_adaptive_split{0};
 
 // Per-call auto-configure master switch (rules in avx512_auto_config.h).
 // Any explicit set_min_parallel_bytes / set_opt_flags call (e.g. from the
@@ -352,32 +351,10 @@ H16Table build_h16_table(const AxisWeights& ax, int64_t width_in, int64_t width_
         if (span <= 64) m.mode = H16_W64;
         else if (span <= 128) m.mode = H16_W128;
         else if (hspan0 <= 128 && hspan1 <= 128) m.mode = H16_SPLIT;
-        else if (g_adaptive_split.load(std::memory_order_relaxed) != 0) {
-            // Adaptive split window: four ~8-element quarters, each spanning
-            // <= 64 source bytes (one masked load + in-lane vpermb each).
-            bool quarter_ok = true;
-            int64_t qstart[4];
-            for (int q = 0; q < 4 && quarter_ok; ++q) {
-                const int64_t s = span_of(8 * q, 8, qstart[q]);
-                quarter_ok = s <= 128;   // up to two 64-byte loads per quarter
-            }
-            if (quarter_ok) {
-                m.mode = H16_QUARTER;
-                for (int q = 0; q < 4; ++q) {
-                    m.window[q] = static_cast<int32_t>(qstart[q]);
-                    // R[e] is nondecreasing within the quarter, so the last
-                    // element's right index gives the window end.
-                    m.two[q] = R[8 * q + 7] - qstart[q] + 1 > 64;
-                    for (int k = 0; k < 8; ++k) {
-                        const int e = 8 * q + k;
-                        // quarter q's index pairs live at byte offset 16*q so
-                        // the vpermt2b index lands on the right output bytes
-                        blk.idx[16 * q + 2 * k] = static_cast<uint8_t>(L[e] - qstart[q]);
-                        blk.idx[16 * q + 2 * k + 1] = static_cast<uint8_t>(R[e] - qstart[q]);
-                    }
-                }
-            } else m.mode = H16_GATHER;
-        } else m.mode = H16_GATHER;
+        else m.mode = H16_GATHER;
+        // NOTE 1.0: the adaptive-split QUARTER mode (four ~8-element windows,
+        // only reachable via set_adaptive_split(1), which neither the harness
+        // nor auto-config ever issued) is removed along with its setup block.
         switch (m.mode) {
             case H16_W64: ++t.count_w64; break;
             case H16_W128: ++t.count_w128; break;
@@ -728,12 +705,11 @@ struct PlanKey {
     int64_t c = 0, h_in = 0, w_in = 0, h_out = 0, w_out = 0;
     uint64_t scale_h_bits = 0, scale_w_bits = 0;
     uint8_t channels_last = 0, align_corners = 0;
-    uint8_t adaptive = 0;   // g_adaptive_split snapshot (affects the h16 table)
     bool operator==(const PlanKey& o) const {
         return c == o.c && h_in == o.h_in && w_in == o.w_in && h_out == o.h_out &&
                w_out == o.w_out && scale_h_bits == o.scale_h_bits &&
                scale_w_bits == o.scale_w_bits && channels_last == o.channels_last &&
-               align_corners == o.align_corners && adaptive == o.adaptive;
+               align_corners == o.align_corners;
     }
 };
 
@@ -962,9 +938,7 @@ torch::Tensor resize_u8(
     const double sw = avx512_resize::compute_scale(W_in, W_out, align_corners, scales_w);
     const PlanKey key{C, H_in, W_in, H_out, W_out,
                       avx512_resize::double_to_bits(sh), avx512_resize::double_to_bits(sw),
-                      static_cast<uint8_t>(channels_last), static_cast<uint8_t>(align_corners),
-                      static_cast<uint8_t>(std::max(0,
-                          g_adaptive_split.load(std::memory_order_relaxed)))};
+                      static_cast<uint8_t>(channels_last), static_cast<uint8_t>(align_corners)};
     const auto cfg = avx512_resize::auto_configure_bilinear_u8(
         N, H_in, W_in, H_out, W_out, channels_last);
     if (u8bilinear::is_auto_config_enabled()) {
@@ -986,9 +960,7 @@ pybind11::dict plan_info(
     const double sw = avx512_resize::compute_scale(W_in, W_out, align_corners);
     const PlanKey key{C, H_in, W_in, H_out, W_out,
                       avx512_resize::double_to_bits(sh), avx512_resize::double_to_bits(sw),
-                      static_cast<uint8_t>(channels_last), static_cast<uint8_t>(align_corners),
-                      static_cast<uint8_t>(std::max(0,
-                          g_adaptive_split.load(std::memory_order_relaxed)))};
+                      static_cast<uint8_t>(channels_last), static_cast<uint8_t>(align_corners)};
     const Plan p = build_plan(key, sh, sw);
     pybind11::dict d;
     d["need_h"] = p.need_h;
@@ -1024,12 +996,6 @@ int64_t get_min_work_per_thread() {
     return u8bilinear::g_min_work_per_thread.load(std::memory_order_relaxed);
 }
 
-void set_adaptive_split(int mode) {
-    u8bilinear::g_auto_config_enabled.store(false, std::memory_order_relaxed);
-    u8bilinear::g_adaptive_split.store(mode);
-}
-int get_adaptive_split() { return u8bilinear::g_adaptive_split.load(); }
-
 
 }  // namespace
 
@@ -1051,11 +1017,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("bytes"));
     m.def("get_min_work_per_thread", &get_min_work_per_thread,
           "Current per-thread work cap");
-    m.def("set_adaptive_split", &set_adaptive_split,
-          "1 on, 0 off (default 0): 8-element quarter windows in the 16-bit horizontal table",
-          pybind11::arg("mode"));
-    m.def("get_adaptive_split", &get_adaptive_split, "Current adaptive split mode");
-    m.def("set_auto_config", &u8bilinear::set_auto_config_enabled,
+        m.def("set_auto_config", &u8bilinear::set_auto_config_enabled,
           "Enable/disable the per-call auto-configure (sweeps disable it)",
           pybind11::arg("enabled"));
     m.def("has_avx512vbmi", &avx512_resize::has_avx512vbmi, "AVX-512BW + VBMI available");
