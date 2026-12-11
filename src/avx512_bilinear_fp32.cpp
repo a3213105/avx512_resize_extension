@@ -563,7 +563,7 @@ AVX512_TARGET static void fused_rows(const float* s0, const float* s1, float* ds
     }
 }
 
-template <bool Spread, bool Pack64>
+template <bool Pack64>
 void bilinear_resize_kernel_impl(
     const ResizePlan& plan, const float* input, float* output, int64_t batches, bool channels_last) {
     const int64_t row_work = plan.row_work;
@@ -649,13 +649,12 @@ void bilinear_resize_kernel_impl(
 
 void bilinear_resize_kernel(
     const ResizePlan& plan, const float* input, float* output, int64_t batches, bool channels_last) {
-    const int flags = g_opt_flags.load(std::memory_order_relaxed);
-    const bool spread = (flags & OPT_SPREAD_VPERMB) != 0;
-    const bool pack = (flags & OPT_VERTICAL_PACK64) != 0;
-    if (spread && pack) bilinear_resize_kernel_impl<true, true>(plan, input, output, batches, channels_last);
-    else if (spread) bilinear_resize_kernel_impl<true, false>(plan, input, output, batches, channels_last);
-    else if (pack) bilinear_resize_kernel_impl<false, true>(plan, input, output, batches, channels_last);
-    else bilinear_resize_kernel_impl<false, false>(plan, input, output, batches, channels_last);
+    // NOTE 1.0: opt_flag is fixed to ALL (3). The Spread template parameter
+    // was never referenced inside impl (both bits selected identical code)
+    // and the Pack64=false variant never ran under auto-config, so only the
+    // packed instantiation remains. set_opt_flags() is kept as a no-op for
+    // API compatibility with the retired tuning harness.
+    bilinear_resize_kernel_impl<true>(plan, input, output, batches, channels_last);
 }
 
 #ifndef AVX512_BILINEAR_STANDALONE_TEST

@@ -851,9 +851,12 @@ void run_plan(const Plan& p, const uint8_t* input, uint8_t* output, int64_t batc
     const int64_t mwpt = g_min_work_per_thread.load(std::memory_order_relaxed);
     const int thread_count = avx512_resize::clamp_threads_by_work(
         static_cast<int64_t>(rows * cost_per_row), rows, mwpt);
-    const int flags = g_opt_flags.load(std::memory_order_relaxed);
-    const bool use_v16 = (flags & OPT_V16) != 0;
-    const bool use_h16 = (flags & OPT_H16) != 0 && p.h16.valid;
+    // NOTE 1.0: opt_flag is fixed to ALL (3). The 16-bit paths keep their
+    // per-row/per-width validity fallbacks (h16 table validity, mulhrs
+    // multiplier validity) because those are data-dependent; only the flag
+    // gating is gone. set_opt_flags() stays as a compatibility no-op.
+    const bool use_v16 = true;
+    const bool use_h16 = p.h16.valid;
     const int64_t gather_end = use_h16 ? p.h16.max_gather_end : p.h.max_gather_end;
 
     #pragma omp parallel if (parallel) num_threads(thread_count)
