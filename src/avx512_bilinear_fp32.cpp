@@ -816,7 +816,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("bytes"));
     m.def("get_min_work_per_thread", &get_min_work_per_thread,
           "Current per-thread work cap");
-    m.def("has_avx512bw", &check_avx512bw, "Check if AVX-512BW is available at runtime");
+    m.def("has_avx512bw", &check_avx512bw, "Check if AVX-512BW (entry also requires VBMI) is available");
     m.def("get_version", &get_version, "Get extension version");
     m.def("get_build_info", &get_build_info, "Get build information");
 }

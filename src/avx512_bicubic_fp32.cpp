@@ -262,7 +262,6 @@ static std::shared_ptr<const Plan> build_plan(
     p.row_work = width_out * p.ce;
     // NOTE 1.0: VBMI is a hard requirement (checked at entry), so the
     // VBMI paths are unconditionally selected here.
-    const bool vbmi = true;
 
     switch (p.ce) {
         case 1: p.path = HPath::Rgba; break;
@@ -674,7 +673,7 @@ AVX512_TARGET static inline __m512d load2x256d(const float* a, const float* b) {
                               _mm256_loadu_pd(reinterpret_cast<const double*>(b)), 1);
 }
 
-AVX512_TARGET static void bc_c2(const float* src, const Plan& p, float* dst, int64_t px0, int64_t px1) {
+AVX512_VBMI_TARGET static void bc_c2(const float* src, const Plan& p, float* dst, int64_t px0, int64_t px1) {  // vpermutex2var (VBMI)
     const double* base = reinterpret_cast<const double*>(src);
     const int32_t* o = p.px_off.data();
     const int64_t s = p.pxs;
@@ -708,7 +707,7 @@ AVX512_TARGET static void bc_c2(const float* src, const Plan& p, float* dst, int
 
 // C=3: per 16-element chunk, 1-3 masked window loads shared by all 4 taps,
 // then one vpermps / vpermt2ps per tap; wide windows fall back to gather.
-AVX512_TARGET static void bc_c3(const float* src, const Plan& p, float* dst, int64_t px0, int64_t px1, bool dmr_prefetchrst2, bool dmr_movrs) {
+AVX512_VBMI_TARGET static void bc_c3(const float* src, const Plan& p, float* dst, int64_t px0, int64_t px1, bool dmr_prefetchrst2, bool dmr_movrs) {  // vpermutex2var (VBMI)
     const int64_t first = px0 * 3, last = px1 * 3;
     for (int64_t i = first; i < last; i += 16) {
         const int64_t g = i >> 4;
@@ -767,7 +766,7 @@ AVX512_TARGET static void bc_c3(const float* src, const Plan& p, float* dst, int
     }
 }
 
-AVX512_TARGET static void horizontal(const float* src,const Plan& p,float* dst,
+AVX512_VBMI_TARGET static void horizontal(const float* src,const Plan& p,float* dst,
                                       int64_t px0,int64_t px1, bool dmr_prefetchrst2, bool dmr_movrs) {
     switch (p.fast) {
         case 4: bc_c4(src, p, dst, px0, px1); return;
@@ -822,7 +821,7 @@ struct ThreadScratch {
     AlignedBuffer pad;
 };
 
-static void bicubic_resize_driver_base(
+AVX512_VBMI_TARGET static void bicubic_resize_driver_base(
     const float* input_data, float* output_data,
     int64_t batches, int64_t channels,
     int64_t height_in, int64_t width_in,
@@ -1102,7 +1101,7 @@ std::string get_build_info() {
       info += std::string("DMR MOVRS runtime: ") + (bicubic::dmr_has_movrs() ? "yes" : "no") + "\n";
       info += std::string("DMR vector MOVRS compiler: ") + (DMR_VECTOR_MOVRS_COMPILER ? "yes" : "no") + "\n";
       info += std::string("DMR vector MOVRS runtime: ") + (bicubic::dmr_has_vector_movrs() ? "yes" : "no") + "\n";
-    info += std::string("AVX512-VBMI paths: ") + (avx512_resize::has_avx512vbmi() ? "available" : "not available") + "\n";
+    info += std::string("AVX-512BW/VBMI: ") + (avx512_resize::has_avx512bw() && avx512_resize::has_avx512vbmi() ? "required, available" : "required, NOT available") + "\n";
 #if defined(__GNUC__)
     info += "Compiler: GCC " + std::to_string(__GNUC__) + "." +
             std::to_string(__GNUC_MINOR__) + "." +
