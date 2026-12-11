@@ -89,7 +89,6 @@ inline int clamp_threads_by_work(int64_t total_work_bytes, int64_t row_count,
 //                          2T; 65536 wins 8T medium; batch always parallel).
 // ---------------------------------------------------------------------------
 struct BilinearU8Config {
-    int opt_flag = 3;                  // V16 | H16 (bit-exact, fastest)
     int64_t min_parallel_bytes = 16384;
     // Fork-width cap in output bytes per thread (plan item: Work-aware
     // Thread Scheduling); -1 = the legacy full-pool fork.
@@ -101,7 +100,6 @@ inline BilinearU8Config auto_configure_bilinear_u8(
     int64_t h_out, int64_t w_out, bool is_channels_last) {
     (void)h_in; (void)w_in; (void)is_channels_last;
     BilinearU8Config cfg;
-    cfg.opt_flag = 3;
     // No option of this kernel couples to the scale ratio (the sweep winners
     // for opt_flag / min_parallel_bytes are scale-independent), so h_in/w_in
     // vs h_out/w_out are only used through the output size below.
@@ -202,7 +200,6 @@ inline BicubicU8Config auto_configure_bicubic_u8(
 //                          fork, 0 caps by rows only, >0 bytes per thread.
 // ---------------------------------------------------------------------------
 struct BilinearF32Config {
-    int opt_flag = 3;
     int64_t min_work_per_thread = -1;
 };
 
@@ -234,11 +231,8 @@ inline BilinearF32Config auto_configure_bilinear_f32(
 //   1 A/B measured it neutral); nhwc_fast is the VBMI-aware runtime decision.
 // ---------------------------------------------------------------------------
 struct BicubicF32Config {
-    int vbmi = 1;
     int pad_lines = -1;
-    int tile_pixels = 0;
-    int min_work_per_thread = 32768;
-    int nhwc_fast = -1;
+    bool tile_pixels = false;   // true: 128-px column tiles, false: full row
 };
 
 inline BicubicF32Config auto_configure_bicubic_f32(
@@ -256,47 +250,25 @@ inline BicubicF32Config auto_configure_bicubic_f32(
     const bool is_batch = batch_size > 1;
     const bool mt = threads > 1;
 
-    // min_work_per_thread: 0 = split as fine as possible (best once the pool
-    // is actually parallel); otherwise keep work chunks large to stay mostly
-    // serial on a single worker (sweep: 4T winner is 32768 on 22/34, 8T is 0).
-    // NOTE 12-11: a direct taskset-pinned A/B on small_64_nchw@T4 did NOT
-    // reproduce the sweep's mwpt=0-at-T4 win there (32768=0.0125ms <= mwpt=0
-    // =0.0129ms while the sweep combo row claimed 2.5x over default), so the
-    // T4 band stays at 32768 — that cell's sweep attribution is suspect
-    // (run-order/interference); revisit with a dedicated A/B before changing.
-    const int64_t mwt = threads >= 8 ? 0 : 32768;
-
+    // NOTE 1.0: vbmi / nhwc_fast were removed (always-on under auto-config);
+    // min_work_per_thread no longer a knob — the kernel derives it from
+    // batch: N > 1 -> 0 (split as fine as possible), N == 1 -> 32768-byte
+    // chunks (stay mostly serial on a single worker).
     if (is_batch) {
-        // Batch (N > 1): always parallelise; vbmi+pack64 win at 8T on both
-        // the upscale and downscale batch cases.
-        cfg.vbmi = 1; cfg.pad_lines = 0;
-        cfg.tile_pixels = 128;
-        cfg.min_work_per_thread = 0;
+        cfg.pad_lines = 0;
+        cfg.tile_pixels = true;
     } else if (is_small) {
-        // Small: vbmi=1 for the up/1:1 cases; plan cache always on.
-        cfg.vbmi = 1; cfg.pad_lines = 0;
-        cfg.tile_pixels = 0;
-        cfg.min_work_per_thread = mwt;
+        cfg.pad_lines = 0;
+        cfg.tile_pixels = false;
     } else if (is_medium) {
-        // Medium: vbmi=1 on the 1:1/upscale family; plan_cache + pad_lines=1
-        // and full parallelism on the downscale family.
-        cfg.vbmi = 1;
         cfg.pad_lines = is_channels_last ? -1 : (downscale ? 1 : 0);
-        cfg.tile_pixels = !downscale && (is_channels_last || mt) ? 128 : 0;
-        cfg.min_work_per_thread = mwt;
+        cfg.tile_pixels = !downscale && (is_channels_last || mt);
     } else {
-        // Large: heavy downscale (video/photo); upscale/1:1 by vbmi
-        // (+ tile=128 once the pool is wide). Plan cache always on.
-        if (downscale) {
-            cfg.vbmi = 1; cfg.pad_lines = -1;
-            cfg.tile_pixels = 0;
-        } else {
-            cfg.vbmi = 1; cfg.pad_lines = -1;
-            cfg.tile_pixels = mt ? 128 : 0;
-        }
-        cfg.min_work_per_thread = mwt;
+        // Large: heavy downscale (video/photo) vs upscale/1:1
+        // (+ tile=128 once the pool is wide).
+        cfg.pad_lines = -1;
+        cfg.tile_pixels = !downscale && mt;
     }
-    cfg.nhwc_fast = -1;   // VBMI-aware runtime decision
     return cfg;
 }
 

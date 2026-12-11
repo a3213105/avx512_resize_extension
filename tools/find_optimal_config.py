@@ -299,7 +299,6 @@ def _apply_bilinear_u8(entry):
     flag = opt.get("opt_flag", BILINEAR_U8_DEFAULT_OPT_FLAG)
     mpb = opt.get("min_parallel_bytes", BILINEAR_U8_DEFAULT_MIN_PAR)
     mwpt = opt.get("min_work_per_thread", BILINEAR_U8_DEFAULT_MWPT)
-    avx.set_u8_bilinear_flags(flag)
     avx.set_u8_bilinear_min_parallel_bytes(mpb)
     avx._C_bilinear_u8.set_min_work_per_thread(mwpt)
     return {}
@@ -316,7 +315,6 @@ def _apply_bicubic_u8(entry):
 def _apply_bilinear_f32(entry):
     opt = dict(entry) if isinstance(entry, list) else {}
     flag = opt.get("opt_flag", BILINEAR_F32_DEFAULT_OPT_FLAG)
-    avx.set_bilinear_f32_opt_flags(flag)
     avx.set_bilinear_f32_fusion(
         opt.get("fusion", BILINEAR_F32_DEFAULT_FUSION))
     avx.set_bilinear_f32_min_work_per_thread(

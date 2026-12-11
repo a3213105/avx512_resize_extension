@@ -396,13 +396,6 @@ class AVX512ResizeExtension:
 
     # Explicit u8 option setters (used by find_optimal / A-B sweeps, and by
     # apps that want to override the auto-configured values).
-    def set_u8_bilinear_flags(self, flags: int) -> None:
-        if _C_bilinear_u8 is not None:
-            _C_bilinear_u8.set_opt_flags(flags)
-
-    def get_u8_bilinear_flags(self) -> int:
-        return _C_bilinear_u8.get_opt_flags() if _C_bilinear_u8 is not None else -1
-
     def set_u8_bilinear_min_parallel_bytes(self, bytes: int) -> None:
         if _C_bilinear_u8 is not None:
             _C_bilinear_u8.set_min_parallel_bytes(bytes)
@@ -576,7 +569,7 @@ def set_auto_config(enabled: bool = True) -> None:
     if not enabled:
         warnings.warn(
             "Auto-configuration is always enabled in the current version. "
-            "Manual configuration via set_opt_flags/set_option is still supported.",
+            "Manual configuration via set_option is still supported.",
             UserWarning
         )
 
@@ -596,7 +589,8 @@ def get_auto_config_info() -> dict:
 
     if _C_bilinear_u8 is not None:
         try:
-            info['bilinear_u8']['opt_flags'] = _C_bilinear_u8.get_opt_flags()
+            info['bilinear_u8']['auto_configured'] = _C_bilinear_u8.get_auto_config_enabled() \
+                if hasattr(_C_bilinear_u8, 'get_auto_config_enabled') else True
         except Exception:
             pass
 
@@ -612,8 +606,6 @@ def print_auto_config_info() -> None:
     info = get_auto_config_info()
     print("=== AVX-512 Resize Auto-Configuration ===")
     print(f"Auto-config enabled: {info['auto_config_enabled']}")
-    if info['bilinear_u8']:
-        print(f"bilinear_u8 opt_flags: {info['bilinear_u8'].get('opt_flags', 'N/A')}")
     if info['bicubic_u8']:
         print(f"bicubic_u8: Auto-configured based on input dimensions")
     print("=" * 40)
@@ -626,7 +618,7 @@ def set_u8_auto_config(enabled: bool = True) -> None:
     """Enable/disable the C++ per-shape u8 auto-config (avx512_auto_config.h).
 
     Disable while running option sweeps (e.g. find_optimal_config.py) so
-    explicit set_opt_flags / set_option calls are not overwritten.
+    explicit set_option calls are not overwritten.
     """
     for ext in (_C_bilinear_u8, _C_bicubic_u8):
         if ext is not None:
@@ -635,16 +627,6 @@ def set_u8_auto_config(enabled: bool = True) -> None:
             except AttributeError:
                 pass
 
-
-def set_u8_bilinear_flags(flags: int) -> None:
-    """Set the bilinear_u8 optimization flag bitmask: bit0 = 16-bit vertical, 
-    bit1 = 16-bit horizontal (default 3). All values produce identical output."""
-    _extension.set_u8_bilinear_flags(flags)
-
-
-def get_u8_bilinear_flags() -> int:
-    """Get the current bilinear_u8 optimization flag bitmask."""
-    return _extension.get_u8_bilinear_flags()
 
 
 def set_u8_bilinear_min_parallel_bytes(bytes: int) -> None:
@@ -689,18 +671,6 @@ def set_f32_interception(enabled: bool = False) -> None:
 def get_f32_interception() -> bool:
     """Whether float32 F.interpolate interception is active."""
     return _extension.get_f32_interception()
-
-
-def set_bilinear_f32_opt_flags(flags: int) -> None:
-    """bilinear_f32 flags: bit0 = SPREAD_VPERMB (C=3 path), bit1 =
-    VERTICAL_PACK64. Default 3 (both on)."""
-    if _C_bilinear_f32 is not None:
-        _C_bilinear_f32.set_opt_flags(flags)
-
-
-def get_bilinear_f32_opt_flags() -> int:
-    """Get the current bilinear_f32 optimization flags."""
-    return _C_bilinear_f32.get_opt_flags() if _C_bilinear_f32 is not None else -1
 
 
 def set_bilinear_f32_fusion(mode: int) -> None:

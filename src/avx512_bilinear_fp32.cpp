@@ -20,7 +20,7 @@
  * - Lanes 1/2 u8 -> u32 widening via one zero-masked VPERMB.
  * - Vertical pass: 64 outputs per iteration with one 64-byte store.
  * - Row-cache stride never a multiple of 4 KB (no 4K aliasing).
- * - set_opt_flags() exposes the two compute changes for A/B measurement.
+ * - NOTE 1.0: the two compute switches are now unconditionally on.
  */
 #ifndef AVX512_BILINEAR_STANDALONE_TEST
 #include <torch/extension.h>
@@ -43,14 +43,8 @@
 
 namespace {
 
-// Optimization switches for A/B measurement (both on by default).
-enum OptFlags : int {
-    OPT_SPREAD_VPERMB = 1,   // lanes 1/2 widening via zero-masked VPERMB (C=3 path)
-    OPT_VERTICAL_PACK64 = 2, // 64-wide vertical pass with one 64-byte store (all paths)
-    OPT_ALL = 3,
-};
-std::atomic<int> g_opt_flags{OPT_ALL};
-
+// NOTE 1.0: the spread/pack64 opt switches are gone — the packed vertical
+// pass is unconditionally on (opt_flag was pinned to ALL=3 by auto-config).
 // Plan item: Horizontal/Vertical fusion for low row-reuse geometry.
 // -1 auto (decide from the plan's shared-row fraction), 0 never, 1 always.
 std::atomic<int> g_fusion_opt{-1};
@@ -60,7 +54,7 @@ std::atomic<int> g_fusion_opt{-1};
 std::atomic<int64_t> g_min_work_per_thread{-1};
 
 // Per-call auto-configure master switch (rules in avx512_auto_config.h).
-// Any explicit set_opt_flags call (e.g. from the tuning harness) disables it
+// Any explicit set_fusion call (e.g. from the tuning harness) disables it
 // so pinned values are kept.
 std::atomic<bool> g_auto_config_enabled{true};
 void set_auto_config_enabled(bool enabled) {
@@ -733,7 +727,6 @@ torch::Tensor avx512_bilinear_resize(
     if (g_auto_config_enabled.load(std::memory_order_relaxed)) {
         const auto cfg = avx512_resize::auto_configure_bilinear_f32(
             N, H_in, W_in, H_out, W_out, is_channels_last);
-        g_opt_flags.store(cfg.opt_flag, std::memory_order_relaxed);
         g_min_work_per_thread.store(cfg.min_work_per_thread,
                                     std::memory_order_relaxed);
     }
@@ -773,11 +766,6 @@ torch::Tensor avx512_bilinear_resize_py(
 
 bool check_avx512bw() { return avx512_resize::has_avx512bw(); }
 
-void set_opt_flags(int flags) {
-    g_auto_config_enabled.store(false, std::memory_order_relaxed);
-    g_opt_flags.store(flags & OPT_ALL, std::memory_order_relaxed);
-}
-int get_opt_flags() { return g_opt_flags.load(std::memory_order_relaxed); }
 
 // -1 auto, 0 never, 1 always (plan item: Horizontal/Vertical Fusion)
 void set_fusion(int mode) { g_fusion_opt.store(mode, std::memory_order_relaxed); }
@@ -817,13 +805,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("input"), py::arg("output_size"), py::arg("align_corners") = false,
           py::arg("scales_h") = py::none(), py::arg("scales_w") = py::none(),
           py::arg("rgb_path") = "cached");
-    m.def("set_opt_flags", &set_opt_flags,
-          "A/B switches: bit0 = VPERMB widening, bit1 = 64-wide vertical store (default 3)",
-          py::arg("flags"));
     m.def("set_auto_config", &set_auto_config_enabled,
           "Enable/disable the per-call auto-configure (sweeps disable it)",
           py::arg("enabled"));
-    m.def("get_opt_flags", &get_opt_flags, "Current optimization flags");
     m.def("set_fusion", &set_fusion, "-1 auto, 0 never, 1 always: H/V row fusion",
           py::arg("mode"));
     m.def("get_fusion", &get_fusion, "Current fusion mode");
@@ -841,8 +825,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef AVX512_BILINEAR_STANDALONE_TEST
 // Entry point for the standalone test harness.
 void v8_run(const float* in, float* out, int64_t N, int64_t C, int64_t Hi, int64_t Wi,
-            int64_t Ho, int64_t Wo, bool cl, bool ac, int rgb_path, int flags) {
-    g_opt_flags.store(flags);
+            int64_t Ho, int64_t Wo, bool cl, bool ac, int rgb_path, int /*flags*/) {
     const double sh = avx512_resize::compute_scale(Hi, Ho, ac, std::nullopt);
     const double sw = avx512_resize::compute_scale(Wi, Wo, ac, std::nullopt);
     const ResizeKey key{C, Hi, Wi, Ho, Wo, avx512_resize::double_to_bits(sh), avx512_resize::double_to_bits(sw),

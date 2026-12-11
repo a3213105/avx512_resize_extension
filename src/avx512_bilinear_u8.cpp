@@ -35,7 +35,7 @@
  *   vertical 16-bit (v0.2.0): o = t + mulhrs(b - t, wb << (15 - p)),
  *                32 outputs per vector; 32-bit VPMADDWD kernel as fallback.
  *
- * set_opt_flags(): bit0 = 16-bit vertical, bit1 = 16-bit horizontal
+ * NOTE 1.0: both 16-bit paths are unconditionally on (former opt_flag=3)
  * (default 3). All settings produce identical output.
  *
  * Supported: uint8, 4-D, C = 1..4 (same channel range as PyTorch's AVX uint8
@@ -77,14 +77,8 @@ std::atomic<int64_t> g_min_parallel_bytes{16384};
 // still only happens when the min_parallel_bytes gate above opens.
 std::atomic<int64_t> g_min_work_per_thread{-1};
 
-// Optimization switches for A/B measurement (all produce identical output).
-enum OptFlags : int {
-    OPT_V16 = 1,     // 16-bit vertical kernel
-    OPT_H16 = 2,     // 16-bit horizontal kernel
-    OPT_ALL = 3,
-};
-std::atomic<int> g_opt_flags{OPT_ALL};
-
+// NOTE 1.0: the V16/H16 opt switches are gone — both 16-bit paths are
+// unconditionally on (opt_flag was pinned to ALL=3 by auto-config).
 // Plan item: Adaptive Split Window. Allow the 16-bit horizontal table to pick
 // a 8-element quarter granularity: a block in the plain SPLIT wall (both
 // 16-element halves span > 128 B, ": GATHER) can still fit four ~8-element
@@ -974,7 +968,6 @@ torch::Tensor resize_u8(
     const auto cfg = avx512_resize::auto_configure_bilinear_u8(
         N, H_in, W_in, H_out, W_out, channels_last);
     if (u8bilinear::is_auto_config_enabled()) {
-        u8bilinear::g_opt_flags.store(cfg.opt_flag, std::memory_order_relaxed);
         u8bilinear::g_min_parallel_bytes.store(cfg.min_parallel_bytes,
                                                std::memory_order_relaxed);
         u8bilinear::g_min_work_per_thread.store(cfg.min_work_per_thread,
@@ -1030,11 +1023,6 @@ void set_min_work_per_thread(int64_t bytes) {
 int64_t get_min_work_per_thread() {
     return u8bilinear::g_min_work_per_thread.load(std::memory_order_relaxed);
 }
-void set_opt_flags(int flags) {
-    u8bilinear::g_auto_config_enabled.store(false, std::memory_order_relaxed);
-    u8bilinear::g_opt_flags.store(flags & u8bilinear::OPT_ALL);
-}
-int get_opt_flags() { return u8bilinear::g_opt_flags.load(); }
 
 void set_adaptive_split(int mode) {
     u8bilinear::g_auto_config_enabled.store(false, std::memory_order_relaxed);
@@ -1063,10 +1051,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("bytes"));
     m.def("get_min_work_per_thread", &get_min_work_per_thread,
           "Current per-thread work cap");
-    m.def("set_opt_flags", &set_opt_flags,
-          "A/B switches (global): bit0 = 16-bit vertical, bit1 = 16-bit horizontal (default 3)",
-          pybind11::arg("flags"));
-    m.def("get_opt_flags", &get_opt_flags, "Current optimization flags");
     m.def("set_adaptive_split", &set_adaptive_split,
           "1 on, 0 off (default 0): 8-element quarter windows in the 16-bit horizontal table",
           pybind11::arg("mode"));
