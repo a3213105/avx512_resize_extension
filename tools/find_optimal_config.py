@@ -13,10 +13,10 @@ all options are pure perf switches):
                                    plan_cache were constant and removed)
 
 f32 family (float32 in/out, ~ULP vs torch's float path):
-    * bilinear_f32 (_C_bilinear_f32): opt_flag (V16 | H16) + rgb_path
-                                     (cached | cached_nosplit | legacy),
-                                     fusion (H/V row blending),
+    * bilinear_f32 (_C_bilinear_f32): fusion (H/V row blending),
                                      min_work_per_thread (fork-width cap)
+                                     (opt_flag / rgb_path were constant and
+                                     removed)
     * bicubic_f32  (_C_bicubic_f32): vbmi | pack64 | pad_lines | plan_cache |
                                     tile_pixels | nhwc_fast |
                                     min_work_per_thread
@@ -140,11 +140,8 @@ BICUBIC_F32_DEFAULTS = {
     "min_work_per_thread": 32768,
 }
 
-# bilinear_f32: opt_flag (0..3) x rgb_path (3 paths) = 12 combos, plus the
-# single-option rows for fusion (-1 auto / 0 / 1) and min_work_per_thread.
-F32_RGB_PATHS = ("cached", "cached_nosplit", "legacy")
-F32_OPT_FLAGS = (0, 1, 2, 3)
-BILINEAR_F32_DEFAULT_OPT_FLAG = 3
+# bilinear_f32: single-option rows for fusion (-1 auto / 0 / 1) and
+# min_work_per_thread.
 BILINEAR_F32_DEFAULT_FUSION = -1                 # kernel runtime decides
 BILINEAR_F32_DEFAULT_MWPT = -1                   # legacy uncapped fork
 
@@ -198,21 +195,15 @@ def bicubic_u8_sweep(multi_thread):
 
 
 def bilinear_f32_sweep(multi_thread):
-    # opt_flag (0..3) x rgb_path (3 paths) = 12 combos + fusion/mwpt rows.
+    # fusion x min_work_per_thread rows (both live auto-config knobs).
     sweep = [("default", None)]
-    for f in F32_OPT_FLAGS:
-        for p in F32_RGB_PATHS:
-            sweep.append([("opt_flag", f), ("rgb_path", p)])
     sweep += [[("fusion", v)] for v in (-1, 0, 1)]
     if multi_thread:
         sweep += [[("min_work_per_thread", m)] for m in (-1, 0, 65536)]
-        # opt_flag x mwpt Cartesian (mwpt=-1 rows already exist as the
-        # opt_flag x rgb_path combos, whose mwpt default is -1, so only
-        # mwpt in {0, 65536} is added here to avoid duplicates). This is
-        # what lets the header rule (opt_flag + mwpt band) be measured as
-        # one real row instead of composed from single-knob rows.
-        sweep += [[("opt_flag", f), ("min_work_per_thread", w)]
-                  for f in F32_OPT_FLAGS for w in (0, 65536)]
+        # fusion x mwpt Cartesian: lets the header rule (fusion + mwpt band)
+        # be measured as one real row instead of composed single-knob rows.
+        sweep += [[("fusion", f), ("min_work_per_thread", w)]
+                  for f in (0, 1) for w in (0, 65536)]
     return sweep
 
 
@@ -307,13 +298,11 @@ def _apply_bicubic_u8(entry):
 
 def _apply_bilinear_f32(entry):
     opt = dict(entry) if isinstance(entry, list) else {}
-    flag = opt.get("opt_flag", BILINEAR_F32_DEFAULT_OPT_FLAG)
     avx.set_bilinear_f32_fusion(
         opt.get("fusion", BILINEAR_F32_DEFAULT_FUSION))
     avx.set_bilinear_f32_min_work_per_thread(
         opt.get("min_work_per_thread", BILINEAR_F32_DEFAULT_MWPT))
-    # rgb_path is a per-call argument, returned for the benchmark call.
-    return {"rgb_path": opt.get("rgb_path", "cached")}
+    return {}
 
 
 def _apply_bicubic_f32(entry):

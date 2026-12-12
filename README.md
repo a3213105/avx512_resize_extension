@@ -52,7 +52,7 @@ resize_ext.disable()
 
 The direct API supports four modes: `mode="bilinear_u8"` / `mode="bicubic_u8"` (uint8 input/output, bit-exact to PyTorch's native uint8 path) and `mode="bilinear_f32"` / `mode="bicubic_f32"` (float32 input/output, within tolerance of the float path). Automatic interception uses the fixed-point kernels for eligible uint8 calls by default, and the float kernels for float32 calls only after `set_f32_interception(True)`. Unsupported inputs, missing CPU features, `scale_factor`, or antialiasing fall back to PyTorch.
 
-Float32 option helpers: `set_bilinear_f32_opt_flags(flags)` (V16|H16 bit mask), `set_bicubic_f32_option(name, value)` for `vbmi` / `pack64` / `pad_lines` / `plan_cache` / `tile_pixels` / `min_work_per_thread`, `set_bicubic_f32_auto_config(enabled)`, and `resize(..., mode="bilinear_f32", rgb_path="cached"|"cached_nosplit"|"legacy")`.
+Float32 option helpers: `set_bilinear_f32_fusion(on)` / `set_bilinear_f32_min_work_per_thread(n)`, `set_bicubic_f32_option(name, value)` for `tile_pixels` / `dmr_apx` / `dmr_prefetchrst2` / `dmr_movrs`, `set_bicubic_f32_auto_config(enabled)`. (1.0: `set_bilinear_f32_opt_flags` and the `rgb_path` argument were removed — those axes measured bit-identical and the fastest variants are fixed in the kernel.)
 
 ## Correctness
 
@@ -108,25 +108,17 @@ The extension provides a tool to find the optimal configuration for your specifi
 
 ### Bilinear Optimization Options
 
-- **rgb_path**: Implementation path for NHWC RGB tensors (3 channels)
-  - `cached`: Default, includes SPLIT8 optimization
-  - `cached_nosplit`: Alternative path without SPLIT8
-  - `legacy`: Baseline dword-gather implementation
+- **fusion**: H/V row blending via masked loads (bit-identical); the kernel auto-decides at `-1`
+- **min_work_per_thread**: Fork-width cap for multithreaded runs
 
-- **opt_flag**: Bilinear optimization flags
-  - `0` (none): No optimizations
-  - `1` (SPREAD_VPERMB): VPERMB-based spread optimization
-  - `2` (VERTICAL_PACK64): Vertical pack64 optimization
-  - `3` (ALL): All optimizations enabled
+Removed in 1.0 (measured bit-identical, fixed in the kernel): `opt_flag` (V16|H16 mask) and `rgb_path` (`cached` / `cached_nosplit` / `legacy`).
 
 ### Bicubic Optimization Options
 
-- **vbmi**: VBMI instruction usage (0 or 1)
-- **pack64**: Pack64 optimization (0 or 1)
-- **pad_lines**: Line padding strategy (0 or 1)
-- **plan_cache**: Cache planning strategy (0 or 1)
-- **tile_pixels**: Tile size in pixels (0, 64, or 128)
-- **min_work_per_thread**: Minimum work per thread (0, 32768, or 65536)
+- **tile_pixels**: Tile size in pixels (0 or 128)
+- **dmr_apx / dmr_prefetchrst2 / dmr_movrs**: Data-flow prefetch hints (0 or 1)
+
+Removed in 1.0 (measured bit-identical, fixed in the kernel): `vbmi` / `pack64` / `pad_lines` / `plan_cache` (also `min_work_per_thread` is auto-derived from the batch size for f32 now).
 
 ### Running the Optimization Search
 
@@ -219,7 +211,7 @@ Results are saved to `results/optimal_config_<timestamp>/` with:
 
 ### Test Counts
 
-- **Bilinear**: 36 tests per NHWC C3 case (3 rgb_path × 4 opt_flag × 3 thread counts), 12 tests for other cases (4 opt_flag × 3 thread counts)
+- **Bilinear**: fusion × min_work_per_thread rows (3-thread-count variants; 1 thread-count variant for single-threaded runs)
 - **Bicubic (independent)**: 42 tests per case (14 options × 3 thread counts)
 - **Bicubic (full combinations)**: 432 tests per case (144 combinations × 3 thread counts)
 

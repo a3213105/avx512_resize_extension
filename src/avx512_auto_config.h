@@ -184,11 +184,9 @@ inline BicubicU8Config auto_configure_bicubic_u8(
 
 // ---------------------------------------------------------------------------
 // bilinear_f32 (_C_bilinear_f32)
-//   A single knob: opt_flag (SPREAD_VPERMB | VERTICAL_PACK64, both outputs
-//   bit-identical). The rgb_path selection is made per call by the caller.
-//   The sweep shows opt_flag=3 wins for every size/threads/layout, and the
-//   FP32 NHWC fast lookups (rgb_path != legacy) win for every NHWC geometry —
-//   so the config is constant.
+//   No knobs left: opt_flag (SPREAD_VPERMB | VERTICAL_PACK64) and the
+//   rgb_path ablation were constant in every sweep — all outputs bit-identical
+//   — and have been folded into the kernel.
 //   Later knobs (P0 batches 2-3), not geometry-coupled through this config:
 //     fusion             : H/V row fusion (bit-identical); kernel runtime
 //                          decides with the v_shared < 0.10 threshold when

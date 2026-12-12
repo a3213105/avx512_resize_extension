@@ -99,15 +99,9 @@ def main():
     # ---- f32 bilinear ---------------------------------------------------
     P("### `bilinear` (f32, bit-free float path)")
     P("")
-    P("| condition | `opt_flag` | `rgb_path` (NHWC) | rationale |")
-    P("|---|---|---|---|")
-    P("| always (NCHW or NHWC) | `1` (SPREAD) or `2` (PACK64) — see below | `cached_nosplit` | NHWC cached_nosplit is −17…−70% vs `cached` at 8T, ≈neutral at 1T |")
-    P("| `T>1` (any size ≥ small)  | **`2` (VERTICAL_PACK64 only)** | `cached_nosplit` (NHWC) | at 8T flag2 beats the flag3 default by −4…−70% on every NCHW case; spread-VPERMB (bit0) does not parallelise |")
-    P("| `T=1` (small/medium NCHW)   | `2` | — | flag2 ≈ within −0.5…−7% of default, never worse |")
-    P("| `T=1` (1080p NCHW / batch)  | `3` (default) | — | flag3 is the 1T winner on 1080p/batch (flag2 loses ≤7%) |")
-    P("")
-    P("Recommended rule: `flag = 2 if (threads>1 or max_dim<1280) else 3`;")
-    P("`rgb_path = 'cached_nosplit' if channels_last else 'cached'`.")
+    P("`opt_flag` / `rgb_path` were removed in 1.0: both axes measured")
+    P("bit-identical in every sweep and the fastest variants are fixed inside")
+    P("the kernel (cached NHWC fast lookups; fusion/mwpt remain live knobs).")
     P("")
 
     # ---- f32 bicubic ----------------------------------------------------

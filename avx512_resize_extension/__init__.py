@@ -328,7 +328,6 @@ class AVX512ResizeExtension:
         size: Tuple[int, int],
         mode: str = 'bilinear_u8',
         align_corners: bool = False,
-        rgb_path: str = 'cached',
     ) -> torch.Tensor:
         """
         Direct AVX-512BW resize function.
@@ -339,8 +338,6 @@ class AVX512ResizeExtension:
             size: Output size (H, W)
             mode: 'bilinear_u8', 'bicubic_u8', 'bilinear_f32', or 'bicubic_f32'
             align_corners: Whether to align corners (default: False)
-            rgb_path: bilinear_f32 NHWC C3 path: 'cached', 'cached_nosplit',
-                or 'legacy'
 
         Returns:
             Resized tensor
@@ -367,8 +364,7 @@ class AVX512ResizeExtension:
         elif mode == 'bicubic_u8' and _C_bicubic_u8 is not None:
             return _C_bicubic_u8.resize(input, size, align_corners)
         elif mode == 'bilinear_f32' and _C_bilinear_f32 is not None:
-            return _C_bilinear_f32.resize(input, size, align_corners,
-                                          rgb_path=rgb_path)
+            return _C_bilinear_f32.resize(input, size, align_corners)
         elif mode == 'bicubic_f32' and _C_bicubic_f32 is not None:
             return _C_bicubic_f32.resize(input, size, align_corners)
         else:
@@ -514,7 +510,6 @@ def resize(
     size: Tuple[int, int],
     mode: str = 'bilinear_u8',
     align_corners: bool = False,
-    rgb_path: str = 'cached',
 ) -> torch.Tensor:
     """
     Direct AVX-512BW resize function.
@@ -525,16 +520,15 @@ def resize(
         size: Output size (H, W)
         mode: 'bilinear_u8', 'bicubic_u8', 'bilinear_f32', or 'bicubic_f32'
         align_corners: Whether to align corners (default: False)
-        rgb_path: bilinear_f32 NHWC C3 path ('cached', 'cached_nosplit',
-            'legacy')
 
     Returns:
         Resized tensor
 
     Raises:
-        RuntimeError: If AVX512BW is not available or input is not supported
+        RuntimeError: If AVX-512BW/VBMI is not available or input is not
+            supported
     """
-    return _extension.resize(input, size, mode, align_corners, rgb_path)
+    return _extension.resize(input, size, mode, align_corners)
 
 
 def get_version() -> str:

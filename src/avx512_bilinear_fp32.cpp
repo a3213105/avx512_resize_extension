@@ -1,10 +1,10 @@
 /*
  * AVX-512BW Optimized Bilinear Resize for PyTorch  (v0.6.0, FP32 in/out)
  *
- * v0.6.0 (FP32): NHWC fast horizontal paths, selected by rgb_path != "legacy":
+ * v0.6.0 (FP32): NHWC fast horizontal paths (1.0: rgb_path ablation option
+ *   removed — the cached path is unconditionally selected):
  *   C=4 256-bit pair load + lane transpose, C=2 128-bit pair load + vpermt2pd,
  *   C=3 window load + vpermps/vpermt2ps (gather fallback for windows > 48 floats).
- *   rgb_path="legacy" keeps the generic per-element FP32 gather for A/B tests.
  *
  * AVX-512 bilinear kernels for CPU uint8 tensors.
  *
@@ -358,11 +358,10 @@ AVX512_TARGET void bilinear_vertical_row(
     }
 }
 
-// rgb_path selects the NHWC fast horizontal paths (C=2/3/4):
-//   CACHED / CACHED_NOSPLIT : use the FP32 NHWC fast lookups
-//   LEGACY                  : generic per-element gather for every C
-enum RgbPath : int { RGB_PATH_LEGACY = 0, RGB_PATH_CACHED = 1, RGB_PATH_CACHED_NOSPLIT = 2 };
-
+// NOTE 1.0: the rgb_path ablation axis (legacy generic gather vs the cached
+// NHWC fast lookups, plus a never-consumed "nosplit" variant) is gone — all
+// three produced bit-identical output and the auto/production path is the
+// cached one.
 struct ResizeKey {
     int64_t channels = 0;
     int64_t h_in = 0;
@@ -373,15 +372,13 @@ struct ResizeKey {
     uint64_t scale_w_bits = 0;
     uint8_t channels_last = 0;
     uint8_t align_corners = 0;
-    uint8_t rgb_path = 0;
     bool operator==(const ResizeKey& other) const {
         return channels == other.channels && h_in == other.h_in &&
                w_in == other.w_in && h_out == other.h_out &&
                w_out == other.w_out && scale_h_bits == other.scale_h_bits &&
                scale_w_bits == other.scale_w_bits &&
                channels_last == other.channels_last &&
-               align_corners == other.align_corners &&
-               rgb_path == other.rgb_path;
+               align_corners == other.align_corners;
     }
 };
 
@@ -421,7 +418,6 @@ ResizePlan build_resize_plan(
     const int64_t width_out = key.w_out;
     const bool channels_last = key.channels_last != 0;
     const bool align_corners = key.align_corners != 0;
-    const int rgb_path = key.rgb_path;
     ResizePlan plan;
     plan.key = key;
     plan.channels = channels;
@@ -454,7 +450,7 @@ ResizePlan build_resize_plan(
         plan.x_lookup.right_dword[work] = static_cast<int32_t>(right_byte);
         plan.x_lookup.weight_right[work] = weight_right;
     }
-    if (channels_last && rgb_path != RGB_PATH_LEGACY && channels >= 2 && channels <= 4) {
+    if (channels_last && channels >= 2 && channels <= 4) {
         plan.fast = build_fp32_nhwc_lookup(plan.x_lookup, channels, width_in, width_out, padded_work);
     }
     plan.row_stride = compute_row_stride(plan.row_work);
@@ -653,20 +649,12 @@ void bilinear_resize_kernel(
 
 #ifndef AVX512_BILINEAR_STANDALONE_TEST
 
-int parse_rgb_path(const std::string& path) {
-    if (path == "cached") return RGB_PATH_CACHED;
-    if (path == "cached_nosplit") return RGB_PATH_CACHED_NOSPLIT;
-    if (path == "legacy") return RGB_PATH_LEGACY;
-    throw std::invalid_argument("rgb_path must be 'cached', 'cached_nosplit', or 'legacy'");
-}
-
 torch::Tensor avx512_bilinear_resize(
     const torch::Tensor& input,
     torch::IntArrayRef output_size,
     bool align_corners,
     std::optional<double> scales_h,
-    std::optional<double> scales_w,
-    int rgb_path) {
+    std::optional<double> scales_w) {
     if (!avx512_resize::has_avx512bw() || !avx512_resize::has_avx512vbmi()) {
         throw std::runtime_error(
             "AVX-512BW/VBMI is not available on this CPU or OS. "
@@ -745,8 +733,7 @@ torch::Tensor avx512_bilinear_resize(
     const ResizeKey key{
         C, H_in, W_in, H_out, W_out,
         avx512_resize::double_to_bits(scale_h), avx512_resize::double_to_bits(scale_w),
-        static_cast<uint8_t>(is_channels_last), static_cast<uint8_t>(align_corners),
-        static_cast<uint8_t>(rgb_path)};
+        static_cast<uint8_t>(is_channels_last), static_cast<uint8_t>(align_corners)};
     const std::shared_ptr<const ResizePlan> plan =
         get_resize_plan(key, H_in, W_in, scale_h, scale_w, scale_h_f, scale_w_f);
     bilinear_resize_kernel(*plan, input.data_ptr<float>(), output.data_ptr<float>(), N, is_channels_last);
@@ -758,10 +745,8 @@ torch::Tensor avx512_bilinear_resize_py(
     torch::IntArrayRef output_size,
     bool align_corners = false,
     std::optional<double> scales_h = std::nullopt,
-    std::optional<double> scales_w = std::nullopt,
-    const std::string& rgb_path = "cached") {
-    return avx512_bilinear_resize(input, output_size, align_corners, scales_h, scales_w,
-                                  parse_rgb_path(rgb_path));
+    std::optional<double> scales_w = std::nullopt) {
+    return avx512_bilinear_resize(input, output_size, align_corners, scales_h, scales_w);
 }
 
 bool check_avx512bw() { return avx512_resize::has_avx512bw(); }
@@ -803,8 +788,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("resize", &avx512_bilinear_resize_py,
           "AVX-512BW optimized bilinear resize for float32 tensors",
           py::arg("input"), py::arg("output_size"), py::arg("align_corners") = false,
-          py::arg("scales_h") = py::none(), py::arg("scales_w") = py::none(),
-          py::arg("rgb_path") = "cached");
+          py::arg("scales_h") = py::none(), py::arg("scales_w") = py::none());
     m.def("set_auto_config", &set_auto_config_enabled,
           "Enable/disable the per-call auto-configure (sweeps disable it)",
           py::arg("enabled"));
@@ -825,11 +809,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef AVX512_BILINEAR_STANDALONE_TEST
 // Entry point for the standalone test harness.
 void v8_run(const float* in, float* out, int64_t N, int64_t C, int64_t Hi, int64_t Wi,
-            int64_t Ho, int64_t Wo, bool cl, bool ac, int rgb_path, int /*flags*/) {
+            int64_t Ho, int64_t Wo, bool cl, bool ac, bool channels_last, bool align_corners) {
     const double sh = avx512_resize::compute_scale(Hi, Ho, ac, std::nullopt);
     const double sw = avx512_resize::compute_scale(Wi, Wo, ac, std::nullopt);
     const ResizeKey key{C, Hi, Wi, Ho, Wo, avx512_resize::double_to_bits(sh), avx512_resize::double_to_bits(sw),
-                        (uint8_t)cl, (uint8_t)ac, (uint8_t)rgb_path};
+                        (uint8_t)cl, (uint8_t)ac};
     auto plan = get_resize_plan(key, Hi, Wi, sh, sw,
         avx512_resize::torch_scale_f32(Hi,Ho,ac), avx512_resize::torch_scale_f32(Wi,Wo,ac));
     bilinear_resize_kernel(*plan, in, out, N, cl);

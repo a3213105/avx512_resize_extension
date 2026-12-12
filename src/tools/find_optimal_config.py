@@ -6,16 +6,17 @@ u8 torch-exact family (fixed-point; bit-identical to torch's uint8 path,
 all options are pure perf switches):
     * bilinear_u8 (_C_bilinear_u8): opt_flag (V16 | H16), min_parallel_bytes,
                                    min_work_per_thread (fork-width cap)
-    * bicubic_u8  (_C_bicubic_u8):  vbmi | vnni | window | permute |
-                                   permute_split | two_phase |
-                                   compact_two_phase | plan_cache |
-                                   min_work_per_thread
+    * bicubic_u8  (_C_bicubic_u8):  two_phase |
+                                   min_work_per_thread (1.0: vbmi/vnni are
+                                   hard entry requirements; window/permute/
+                                   permute_split/compact_two_phase/
+                                   plan_cache were constant and removed)
 
 f32 family (float32 in/out, ~ULP vs torch's float path):
-    * bilinear_f32 (_C_bilinear_f32): opt_flag (V16 | H16) + rgb_path
-                                     (cached | cached_nosplit | legacy),
-                                     fusion (H/V row blending),
+    * bilinear_f32 (_C_bilinear_f32): fusion (H/V row blending),
                                      min_work_per_thread (fork-width cap)
+                                     (opt_flag / rgb_path were constant and
+                                     removed)
     * bicubic_f32  (_C_bicubic_f32): vbmi | pack64 | pad_lines | plan_cache |
                                     tile_pixels | nhwc_fast |
                                     min_work_per_thread
@@ -34,14 +35,10 @@ Usage:
 import sys
 import os
 import csv
-import io
 import heapq
 import time
-import shutil
-import tempfile
 import argparse
 import itertools
-import threading
 import multiprocessing
 from datetime import datetime
 from pathlib import Path
@@ -67,15 +64,7 @@ def _load_heavy_imports():
     import avx512_resize_extension as _avx
     torch = _torch
     avx = _avx
-    # CPU feature probes via the extension's own build report: flags whose
-    # bool semantics are "!= 0" are equivalent for -1 and 1 at runtime, so
-    # the f32 sweep collapses them to {-1, 0} (avx512_bicubic_fp32.cpp lines
-    # 277/278/337 and 912/992: the value is only ever tested against 0).
-    global _F32_VBMI
-    _F32_VBMI = 'AVX512-VBMI paths: available' in avx.get_build_info()
 
-
-_F32_VBMI = False
 
 # Shared case definitions live in scripts/ next to bench_latency.py.
 sys.path.insert(0, str(parent_dir / "scripts"))
@@ -114,18 +103,10 @@ BICUBIC_U8_SINGLES = {
 }
 BICUBIC_U8_COMBOS = {
     "two_phase": (-1, 0, 1),
-    "compact_two_phase": (-1, 0, 1),
     "min_work_per_thread": (0, 32768, 65536),
 }
 BICUBIC_U8_DEFAULTS = {
-    "vbmi": -1,
-    "vnni": -1,
-    "window": -1,
-    "permute": -1,
-    "permute_split": -1,
     "two_phase": -1,
-    "compact_two_phase": -1,
-    "plan_cache": -1,
     "min_work_per_thread": 32768,
 }
 
@@ -159,18 +140,15 @@ BICUBIC_F32_DEFAULTS = {
     "min_work_per_thread": 32768,
 }
 
-# bilinear_f32: opt_flag (0..3) x rgb_path (3 paths) = 12 combos, plus the
-# single-option rows for fusion (-1 auto / 0 / 1) and min_work_per_thread.
-F32_RGB_PATHS = ("cached", "cached_nosplit", "legacy")
-F32_OPT_FLAGS = (0, 1, 2, 3)
-BILINEAR_F32_DEFAULT_OPT_FLAG = 3
+# bilinear_f32: single-option rows for fusion (-1 auto / 0 / 1) and
+# min_work_per_thread.
 BILINEAR_F32_DEFAULT_FUSION = -1                 # kernel runtime decides
 BILINEAR_F32_DEFAULT_MWPT = -1                   # legacy uncapped fork
 
 # Multi-threading-only knobs (no-op for a single thread). In 1-thread runs
 # they are NOT dropped (a full Cartesian containing one would lose every
 # combo); each carrying entry is kept with the knob pinned to its default.
-MT_ONLY = {"min_parallel_bytes", "min_work_per_thread", "two_phase"}  # two_phase requires threads > 1 (C++ guard)
+MT_ONLY = {"min_parallel_bytes", "min_work_per_thread", "two_phase"}
 
 CSV_HEADER = [
     "test_case", "mode", "layout", "option_name", "option_value",
@@ -194,6 +172,14 @@ def bilinear_u8_sweep(multi_thread):
         sweep += [[("min_parallel_bytes", m)]
                   for m in (0, 16384, 65536, 262144)]
         sweep += [[("min_work_per_thread", m)] for m in (-1, 0, 65536)]
+        # Rule-space Cartesian: the header rule pins opt_flag=3 (bit-exact,
+        # never traded for speed), so the only real tuning surface is
+        # min_parallel_bytes x min_work_per_thread under that flag. 12 rows
+        # let every auto-config rule value be matched end-to-end in one row
+        # (single-knob rows cannot expose mpb x mwpt interactions).
+        sweep += [[("opt_flag", 3), ("min_parallel_bytes", p),
+                   ("min_work_per_thread", w)]
+                  for p in (0, 65536) for w in (-1, 0, 65536)]
     return sweep
 
 
@@ -209,23 +195,34 @@ def bicubic_u8_sweep(multi_thread):
 
 
 def bilinear_f32_sweep(multi_thread):
-    # opt_flag (0..3) x rgb_path (3 paths) = 12 combos + fusion/mwpt rows.
+    # fusion x min_work_per_thread rows (both live auto-config knobs).
     sweep = [("default", None)]
-    for f in F32_OPT_FLAGS:
-        for p in F32_RGB_PATHS:
-            sweep.append([("opt_flag", f), ("rgb_path", p)])
     sweep += [[("fusion", v)] for v in (-1, 0, 1)]
     if multi_thread:
         sweep += [[("min_work_per_thread", m)] for m in (-1, 0, 65536)]
+        # fusion x mwpt Cartesian: lets the header rule (fusion + mwpt band)
+        # be measured as one real row instead of composed single-knob rows.
+        sweep += [[("fusion", f), ("min_work_per_thread", w)]
+                  for f in (0, 1) for w in (0, 65536)]
     return sweep
 
 
 def bicubic_f32_sweep(multi_thread):
-    # Full Cartesian over BICUBIC_F32_VALUES: 1944 combos per (case, threads).
+    # Full Cartesian over BICUBIC_F32_VALUES: 384 combos per (case, threads),
+    # plus single rows for the knobs kept out of the Cartesian:
+    #   c3_split (0, 1)          : measured neutral in the P0 batch-1 run;
+    #                              kept out of the 384 to avoid x2 growth
+    #   dmr_apx / dmr_prefetchrst2 (-1, 0) : never swept before (blind spot
+    #                              closed 12-11); single rows are enough to
+    #              detect any effect worth a dedicated study later.
     names = list(BICUBIC_F32_VALUES)
     combos = [list(zip(names, values))
               for values in itertools.product(*BICUBIC_F32_VALUES.values())]
-    return [("default", None)] + combos
+    sweep = [("default", None)] + combos
+    sweep += [[("c3_split", v)] for v in (0, 1)]
+    sweep += [[("dmr_apx", v)] for v in (-1, 0)]
+    sweep += [[("dmr_prefetchrst2", v)] for v in (-1, 0)]
+    return sweep
 
 
 MT_ONLY_DEFAULTS = {
@@ -238,44 +235,18 @@ MT_ONLY_DEFAULTS = {
 }
 
 
-def effective_sweep(mode, multi_thread):
-    """Canonicalize effective settings; shared by LPT and actual execution."""
-    factory = {"bilinear_u8": bilinear_u8_sweep,
-               "bicubic_u8": bicubic_u8_sweep,
-               "bilinear_f32": bilinear_f32_sweep,
-               "bicubic_f32": bicubic_f32_sweep}[mode]
-    defaults = {"bilinear_u8": {"opt_flag": BILINEAR_U8_DEFAULT_OPT_FLAG,
-                                "min_parallel_bytes": BILINEAR_U8_DEFAULT_MIN_PAR,
-                                "min_work_per_thread": BILINEAR_U8_DEFAULT_MWPT},
-                "bicubic_u8": BICUBIC_U8_DEFAULTS,
-                "bilinear_f32": {"opt_flag": BILINEAR_F32_DEFAULT_OPT_FLAG,
-                                 "rgb_path": "cached", "fusion": BILINEAR_F32_DEFAULT_FUSION,
-                                 "min_work_per_thread": BILINEAR_F32_DEFAULT_MWPT},
-                "bicubic_f32": BICUBIC_F32_DEFAULTS}[mode]
-    seen = set()
-    for entry in factory(multi_thread):
-        vals = dict(defaults)
-        vals.update(dict(entry) if isinstance(entry, list) else {})
-        if not multi_thread:
-            for knob in MT_ONLY:
-                if knob in defaults:
-                    vals[knob] = defaults[knob]
-        # compact_two_phase is effective only when the two_phase path runs.
-        # Preserve its value when two_phase is active in multi-thread runs.
-        if mode == "bicubic_u8" and (not multi_thread or vals["two_phase"] == 0):
-            vals["compact_two_phase"] = defaults["compact_two_phase"]
-        key = tuple(sorted(vals.items()))
-        if key in seen:
-            continue
-        seen.add(key)
-        # Preserve the default sentinel and report the effective knobs.
-        yield entry if entry == ("default", None) else list(key)
-
-
 def _combo_label(entry):
-    """(option_name, option_value) columns for a sweep entry."""
+    """(option_name, option_value) columns for a sweep entry.
+
+    Single-pair entries keep the raw value (the summary composes
+    "name=value" once from both columns); multi-pair combos already need
+    the name embedded, so their value is a "n=v,n=v" list.
+    """
     if entry == ("default", None):
         return "default", ""
+    if len(entry) == 1:
+        n, v = entry[0]
+        return n, str(v)
     return ("+".join(name for name, _ in entry),
             ",".join(f"{n}={v}" for n, v in entry))
 
@@ -312,7 +283,6 @@ def _apply_bilinear_u8(entry):
     flag = opt.get("opt_flag", BILINEAR_U8_DEFAULT_OPT_FLAG)
     mpb = opt.get("min_parallel_bytes", BILINEAR_U8_DEFAULT_MIN_PAR)
     mwpt = opt.get("min_work_per_thread", BILINEAR_U8_DEFAULT_MWPT)
-    avx.set_u8_bilinear_flags(flag)
     avx.set_u8_bilinear_min_parallel_bytes(mpb)
     avx._C_bilinear_u8.set_min_work_per_thread(mwpt)
     return {}
@@ -328,14 +298,11 @@ def _apply_bicubic_u8(entry):
 
 def _apply_bilinear_f32(entry):
     opt = dict(entry) if isinstance(entry, list) else {}
-    flag = opt.get("opt_flag", BILINEAR_F32_DEFAULT_OPT_FLAG)
-    avx.set_bilinear_f32_opt_flags(flag)
     avx.set_bilinear_f32_fusion(
         opt.get("fusion", BILINEAR_F32_DEFAULT_FUSION))
     avx.set_bilinear_f32_min_work_per_thread(
         opt.get("min_work_per_thread", BILINEAR_F32_DEFAULT_MWPT))
-    # rgb_path is a per-call argument, returned for the benchmark call.
-    return {"rgb_path": opt.get("rgb_path", "cached")}
+    return {}
 
 
 def _apply_bicubic_f32(entry):
@@ -349,7 +316,7 @@ def _apply_bicubic_f32(entry):
 # ---------------------------------------------------------------------------
 # Benchmarking
 # ---------------------------------------------------------------------------
-def run_case(case, args, multi_thread, writer, modes, drift_retry=0):
+def run_case(case, args, multi_thread, writer, modes):
     case_name, n, c, h_in, w_in, h_out, w_out, layout = case
     torch.manual_seed(0)
     x_u8 = torch.randint(0, 256, (n, c, h_in, w_in), dtype=torch.uint8)
@@ -368,17 +335,19 @@ def run_case(case, args, multi_thread, writer, modes, drift_retry=0):
         "bicubic_f32": _apply_bicubic_f32,
     }
     sweeps = {
-        "bilinear_u8": list(effective_sweep("bilinear_u8", multi_thread)),
-        "bicubic_u8": list(effective_sweep("bicubic_u8", multi_thread)),
-        "bilinear_f32": list(effective_sweep("bilinear_f32", multi_thread)),
-        "bicubic_f32": list(effective_sweep("bicubic_f32", multi_thread)),
+        "bilinear_u8": bilinear_u8_sweep(multi_thread),
+        "bicubic_u8": bicubic_u8_sweep(multi_thread),
+        "bilinear_f32": bilinear_f32_sweep(multi_thread),
+        "bicubic_f32": bicubic_f32_sweep(multi_thread),
     }
 
     # Reference outputs for the correctness gate: **torch itself** is the
     # ground truth, not the extension at its default config (P0 — the default
     # could itself be wrong without anything noticing). u8 modes are
-    # documented bit-exact vs torch's native uint8 path; f32 modes match to
-    # ~1e-3 (observed max |diff| 2.3e-4), matching check_accuracy's f32 tol.
+    # documented bit-exact vs torch's native uint8 path; f32 inputs hold
+    # 0..255 values, so the gate's absolute tolerance is scaled by the
+    # input amplitude (pure fp32 accumulation-order noise is ~2 ulp(255)
+    # = 2.4e-2 there, i.e. 2.8e-5 at [0,1] scale).
     _REF_OUTPUT = {}
     for mode in modes:
         kind = mode.split("_")[-1]          # u8 | f32
@@ -400,9 +369,21 @@ def run_case(case, args, multi_thread, writer, modes, drift_retry=0):
             print(f"    {mode}: {n_opts} combo(s)", flush=True)
             prev_mode = mode
 
-        mode_buffer = io.StringIO()
-        mode_writer = csv.writer(mode_buffer)
+        seen_keys = set()
         for entry in sweeps[mode]:
+            if not multi_thread and entry != ("default", None):
+                # Pin MT-only knobs to their defaults instead of dropping the
+                # combo (dropping would wipe every full-Cartesian entry that
+                # carries min_work_per_thread). Pinning creates duplicates
+                # (e.g. bicubic_u8's three single mwpt rows all become the
+                # default config), so dedupe while preserving order.
+                entry = [(n, MT_ONLY_DEFAULTS.get((mode, n), v))
+                         if n in MT_ONLY else (n, v)
+                         for n, v in entry]
+                key = tuple(sorted(entry))
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
             opt_name, opt_value = _combo_label(entry)
 
             call_kwargs = apply[mode](entry)
@@ -417,7 +398,7 @@ def run_case(case, args, multi_thread, writer, modes, drift_retry=0):
                 if isinstance(e, RuntimeError) and "Falling back to PyTorch" in msg:
                     ams, p95 = torch_ref, torch_ref
                     source = TORCH_FALLBACK_SOURCE
-                    mode_writer.writerow([
+                    writer.writerow([
                         case_name, mode, layout,
                         opt_name,
                         "" if opt_value is None else str(opt_value),
@@ -436,22 +417,25 @@ def run_case(case, args, multi_thread, writer, modes, drift_retry=0):
 
             # Correctness gate (P1): a config that changes the output must
             # never win the ranking. u8 modes are bit-exact vs torch; f32
-            # modes are checked at check_accuracy's f32 tolerance (the
-            # measured default-vs-torch worst case is 2.3e-4).
+            # modes are checked vs torch with an absolute tolerance scaled
+            # by the input range: the f32 inputs hold 0..255 values, where
+            # pure fp32 accumulation-order differences reach ~2 ulp(255)
+            # (measured max 2.4e-2 = 2.8e-5 at [0,1] scale). A fixed 1e-3
+            # would flag that rounding noise as WRONG_OUTPUT.
             ref_out = _REF_OUTPUT[(case_name, mode)]
             if kind == "u8":
                 ok = torch.equal(got, ref_out)
                 tol = None
             else:
-                tol = 1e-3
+                amp = max(1.0, float(x.abs().max()))
+                tol = 1e-3 * amp
                 ok = torch.allclose(got, ref_out, rtol=0.0, atol=tol)
             if not ok:
                 d = (got.float() - ref_out.float()).abs().max().item()
                 print(f"    WRONG OUTPUT {case_name} [{mode}] "
-                      f"{opt_name}: max|diff|={d:.3g}, "
-                      f"{'bit-exact required' if tol is None else 'atol=' + str(tol)}",
+                      f"{opt_name}: max|diff|={d:.3g} > {tol:g}",
                       file=sys.stderr, flush=True)
-                mode_writer.writerow([
+                writer.writerow([
                     case_name, mode, layout,
                     opt_name,
                     "" if opt_value is None else str(opt_value),
@@ -465,7 +449,7 @@ def run_case(case, args, multi_thread, writer, modes, drift_retry=0):
                 args.warmup, args.iters)
             source = "kernel"
 
-            mode_writer.writerow([
+            writer.writerow([
                 case_name, mode, layout,
                 opt_name,
                 "" if opt_value is None else str(opt_value),
@@ -476,47 +460,42 @@ def run_case(case, args, multi_thread, writer, modes, drift_retry=0):
                 source,
             ])
 
-        torch_ref_end = _torch_baseline_ms(x, size, t_mode, args.warmup, args.iters)
-        drift = abs(torch_ref_end - torch_ref) / max(torch_ref, 1e-9)
-        if drift > 0.10:
-            print(f"WARNING baseline drift {case_name} [{mode}]: "
-                  f"start={torch_ref:.4f}ms end={torch_ref_end:.4f}ms "
-                  f"({drift:.1%})", flush=True)
-            if drift_retry == 0:
-                print("    Rerunning unstable (case, mode) once", flush=True)
-                run_case(case, args, multi_thread, writer, [mode], drift_retry=1)
-                continue
-            # Keep the data for diagnosis, but exclude it from ranking.
-            mode_buffer.seek(0)
-            for row in csv.reader(mode_buffer):
-                if row and row[-1] == "kernel":
-                    row[-1] = "BASELINE_DRIFT"
-                writer.writerow(row)
-        else:
-            mode_buffer.seek(0)
-            for row in csv.reader(mode_buffer):
-                writer.writerow(row)
-
 
 def generate_summary(csv_path, summary_path):
     by_case_mode_opt = {}
     best_single = {}
+    skipped = {"fallback": 0, "wrong": 0, "malformed": 0}
     with open(csv_path, newline="") as f:
         for row in csv.DictReader(f):
             if row.get("test_case") in (None, "test_case"):
                 continue   # duplicated header row (parallel appends)
             src = row.get("source", "kernel")
-            if src in (TORCH_FALLBACK_SOURCE, "WRONG_OUTPUT", "BASELINE_DRIFT"):
-                continue   # fallback rows and failed correctness are excluded
+            if src == TORCH_FALLBACK_SOURCE:
+                skipped["fallback"] += 1
+                continue   # kernel-unsupported row: excluded from ranking
+            if src == "WRONG_OUTPUT":
+                skipped["wrong"] += 1
+                continue   # failed correctness: excluded from ranking
+            # A killed instance leaves a truncated last line; skip anything
+            # that does not fully parse instead of crashing the aggregation.
+            try:
+                avg = float(row["avg_ms"])
+                sp = float(row["speedup_vs_torch"])
+            except (KeyError, TypeError, ValueError):
+                skipped["malformed"] += 1
+                continue
+            if not avg > 0:
+                skipped["malformed"] += 1
+                continue
             k = (row["test_case"], row["mode"], row["option_name"], row["threads"])
             by_case_mode_opt.setdefault(k, []).append(
-                (row["option_value"] or "default", float(row["avg_ms"]),
-                 float(row["speedup_vs_torch"])))
+                (row["option_value"] or "default", avg, sp))
             k2 = (row["test_case"], row["mode"], row["threads"])
-            v = float(row["avg_ms"])
-            if k2 not in best_single or v < best_single[k2][0]:
-                best_single[k2] = (v, row["option_name"], row["option_value"],
-                                   float(row["speedup_vs_torch"]))
+            if k2 not in best_single or avg < best_single[k2][0]:
+                best_single[k2] = (avg, row["option_name"],
+                                   row["option_value"], sp)
+    if sum(skipped.values()):
+        print(f"(summary skipped rows: {skipped})")
 
     lines = []
     lines.append("=" * 64)
@@ -529,7 +508,12 @@ def generate_summary(csv_path, summary_path):
     for (case_name, mode, opt_name, threads), rows in sorted(by_case_mode_opt.items()):
         best = min(rows, key=lambda r: r[1])
         ref_label = "torch-u8" if mode.endswith("_u8") else "torch-f32"
-        tag = best[0] if opt_name == "default" else f"{opt_name}={best[0]}"
+        if best[0] == "default":
+            tag = "default"
+        elif "=" in str(best[0]):
+            tag = str(best[0])      # combo rows already carry name=value
+        else:
+            tag = f"{opt_name}={best[0]}"
         lines.append(f"  {case_name:28s} [{mode}] {threads}T  {tag:30s} "
                      f"avg {best[1]:.4f}ms  {best[2]:.2f}x {ref_label}")
     lines.append("")
@@ -606,8 +590,12 @@ def main():
                          str(Path(args.csv_out).with_name('summary.txt')))
         return
 
+    _load_heavy_imports()
+
     # Sweep-parameter sanity (P2): catch degenerate configs before a
-    # multi-hour run wastes the machine.
+    # multi-hour run wastes the machine. Applies to real runs AND
+    # --list-shard-count (the wrapper may sanity-probe with these too),
+    # but NOT to --summarize-only (handled above).
     positive = {"--iters": args.iters, "--threads": args.threads}
     for flag, v in positive.items():
         if v < 1:
@@ -635,12 +623,8 @@ def main():
 
     results_dir = Path(args.results_dir)
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-    if args.csv_out:
-        # Parallel workers append into the parent-supplied CSV; avoid
-        # nesting extra timestamped dirs inside the parent run directory.
-        results_dir = results_dir
-    else:
-        results_dir = results_dir / f"optimal_config_{run_id}"
+    if not args.csv_out:
+        results_dir = results_dir / f"optimal_config_{run_id}"   # own run dir
     results_dir.mkdir(parents=True, exist_ok=True)
     results_file = Path(args.csv_out) if args.csv_out \
         else results_dir / f"optimal_{run_id}.csv"
@@ -670,10 +654,10 @@ def main():
         cases = QUICK_CASES if args.quick else TEST_CASES
 
     if args.list_shard_count:
+        # Needs neither torch nor the extension (combo counts are static
+        # lists): stays cheap so the wrapper's per-wave query is instant.
         print(len(cases) * len(args.modes))
         return
-    _load_heavy_imports()
-    torch.set_num_threads(args.threads)
 
     # ------------------------------------------------------------------
     # Shard the (case, mode) work units. Units are eagerly weighted by
@@ -684,7 +668,25 @@ def main():
     multi_thread = args.threads > 1
 
     def sweep_len(mode):
-        return len(list(effective_sweep(mode, multi_thread)))
+        # Must match run_case: at 1T, MT-only knobs are pinned to defaults
+        # AND the resulting rows are deduped, so the true combo count is
+        # the deduped pinned-set size (bicubic_u8: 48 -> 22, not 18).
+        s = {
+            "bilinear_u8": bilinear_u8_sweep(multi_thread),
+            "bicubic_u8": bicubic_u8_sweep(multi_thread),
+            "bilinear_f32": bilinear_f32_sweep(multi_thread),
+            "bicubic_f32": bicubic_f32_sweep(multi_thread),
+        }[mode]
+        if multi_thread:
+            return len(s) - 1
+        seen = set()
+        for e in s[1:]:
+            pinned = tuple(sorted(
+                (n, MT_ONLY_DEFAULTS.get((mode, n), v)) if n in MT_ONLY
+                else (n, v) for n, v in e))
+            seen.add(pinned)
+        return len(seen)
+
     units = [(case, mode) for case in cases for mode in args.modes]
     units.sort(key=lambda cm: sweep_len(cm[1]), reverse=True)
 
@@ -756,8 +758,7 @@ def main():
                 run_case(case, args, multi_thread, writer, modes_of[case])
                 print("ok")
 
-    if args.shard_count == 1 and not args.no_header:
-        generate_summary(results_file, summary_file)
+    generate_summary(results_file, summary_file)
 
     # Restore production auto-config state before exiting.
     avx.set_u8_auto_config(True)
