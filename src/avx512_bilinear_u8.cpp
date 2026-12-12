@@ -86,7 +86,7 @@ std::atomic<int64_t> g_min_work_per_thread{-1};
 // neutral-to-negative on GNR, so OFF like P0-2's c3_split; kept for A/B).
 
 // Per-call auto-configure master switch (rules in avx512_auto_config.h).
-// Any explicit set_min_parallel_bytes / set_opt_flags call (e.g. from the
+// Any explicit set_min_parallel_bytes / set_min_work_per_thread call (e.g. from the
 // tuning harness) disables it so pinned values are kept.
 static std::atomic<bool> g_auto_config_enabled{true};
 void set_auto_config_enabled(bool enabled) {

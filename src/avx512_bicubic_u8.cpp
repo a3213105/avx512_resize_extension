@@ -17,13 +17,8 @@
  *       out = clamp((2^(p-1) + sum_j w_j * in_j) >> p, 0, 255)
  *     with a uint8 intermediate image. A pass is skipped if that size is unchanged.
  *
- * Optimizations (all bit-exact, each switchable with set_option):
- *   "vnni"          AVX512-VNNI vpdpwssd instead of vpmaddwd + vpaddd.
- *   "permute"       1 byte/elem rows (NCHW, NHWC C=1): 2x64B loads + vpermt2b
- *                   instead of a dword gather when 16 outputs span <= 128 bytes.
- *   "permute_split" strong downscale: each 8-output half gets its own 128-byte
- *                   window (4 loads + 2 vpermt2b + blend). Gather beyond ~17x.
- *   "window"        NHWC C=2..4: one 16-byte load = the 4 tap pixels of an output.
+ * Optimizations (all bit-exact; 1.0 fixes vnni / permute / permute_split /
+ *   window inside the kernel — only two_phase is still switchable):
  *   "two_phase"     multi-threaded: horizontal rows computed once into a shared
  *                   uint8 image, barrier, then vertical. Auto (-1) when the
  *                   per-thread ring scheme would redo > 20% of horizontal rows.
@@ -34,10 +29,8 @@
  *   parameter. The kernel section below (between the BICUBIC_U8_KERNEL_PASS
  *   guards) is therefore compiled four times by having this file include
  *   itself, each time with a different namespace / target / feature macros:
- *     k_vbmi_vnni (the only instantiations; BW+VBMI+VNNI are hard entry
- *     requirements).
- *   build_plan() picks one at run time from CPUID and the options, so a CPU
- *   without VBMI/VNNI never executes those instructions. No -march is needed.
+ *   Only k_vbmi_vnni is instantiated: BW+VBMI+VNNI are hard entry
+ *   requirements (checked before any kernel runs). No -march is needed.
  */
 
 // ===========================================================================

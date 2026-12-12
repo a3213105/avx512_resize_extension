@@ -216,11 +216,8 @@ using avx512_resize::AlignedVec;
 // ---------------------------------------------------------------------------
 // Plan: tables that depend only on geometry + options.
 // ---------------------------------------------------------------------------
-enum class HPath { SingleChannel, Rgb, RgbVbmi, Rgba, TwoChannelVbmi, PerTap };
-
 struct Plan {
     std::array<int64_t, 12> key{};
-    HPath path = HPath::PerTap;
     int64_t ce = 1;              // channels per pixel in a row (NHWC: C, NCHW: 1)
     int64_t width_in = 0, width_out = 0;
     int64_t row_work = 0;        // output elements per row
@@ -228,8 +225,7 @@ struct Plan {
     int64_t ws = 0;              // weight stream stride (floats), per tap
     int64_t os = 0;              // offset stream stride (int32), per tap
     float* weights = nullptr;    // [4][ws], indexed by output element
-    int32_t* offsets = nullptr;  // [4][os], meaning depends on path
-    int32_t* shifts = nullptr;   // [4][ws], SingleChannel only
+    int32_t* offsets = nullptr;  // [4][os], tap source element offset
     int64_t max_read_end = 0;    // max byte index (exclusive) read by the gather path in a row
     std::vector<std::array<float, 4>> y_weights;
     std::vector<std::array<int64_t, 4>> y_coords;
@@ -260,15 +256,6 @@ static std::shared_ptr<const Plan> build_plan(
     p.width_in = width_in;
     p.width_out = width_out;
     p.row_work = width_out * p.ce;
-    // NOTE 1.0: VBMI is a hard requirement (checked at entry), so the
-    // VBMI paths are unconditionally selected here.
-
-    switch (p.ce) {
-        case 1: p.path = HPath::Rgba; break;
-        case 2: p.path = HPath::Rgba; break;
-        case 3: p.path = HPath::Rgba; break;
-        default: p.path = HPath::Rgba; break;
-    }
     p.px_block = 16;
 
     // torch float path: float division (area_pixel_compute_scale<float>).
@@ -287,18 +274,12 @@ static std::shared_ptr<const Plan> build_plan(
     const int64_t padded_px = round_up(width_out, p.px_block);
     const int64_t padded_work = padded_px * p.ce;
     p.ws = line_stride(padded_work, /*pad=*/true);
-    const bool per_pixel_offsets =
-        p.path == HPath::Rgba || p.path == HPath::Rgb || p.path == HPath::RgbVbmi ||
-        p.path == HPath::TwoChannelVbmi;
     p.os = line_stride(padded_work, /*pad=*/true);
-    const bool need_shifts = p.path == HPath::SingleChannel;
 
-    const size_t n4 = static_cast<size_t>(4 * p.ws + 4 * p.os + (need_shifts ? 4 * p.ws : 0));
+    const size_t n4 = static_cast<size_t>(4 * p.ws + 4 * p.os);
     p.storage.get(n4 * 4 + 64);   // 64B-aligned arena
-    float* weights_base = reinterpret_cast<float*>(p.storage.ptr);
-    p.weights = weights_base;
+    p.weights = reinterpret_cast<float*>(p.storage.ptr);
     p.offsets = reinterpret_cast<int32_t*>(p.weights + 4 * p.ws);
-    p.shifts = need_shifts ? p.offsets + 4 * p.os : nullptr;
 
     for (int64_t i = 0; i < p.ws; ++i) {
         const int64_t valid = std::min(i, p.row_work - 1);
@@ -406,9 +387,7 @@ static std::shared_ptr<const Plan> build_plan(
             // NOTE 1.0: the c3_split split-window path was removed after the
             // full-matrix sweep (results/optimal_config_20261211_074721)
             // measured c3_split=1 median -1.8% vs -0 with individual
-            // regressions up to +499%; auto-config keeps it at 0 forever, so
-            // the plan-build and kernel branches never executed. The ablation
-            // set_option("c3_split", ...) now reports but does not engage.
+            // regressions up to +499%.
         }
     }
     // Column tiles: auto-config uses only 0 (full row) and 128; the 64/256
@@ -456,161 +435,6 @@ AVX512_TARGET static inline __m512 madd(__m512 sum, __m512 pixels, __m512 weight
     return _mm512_add_ps(sum, _mm512_mul_ps(pixels, weights));
 }
 
-AVX512_TARGET static inline __m512 u8_to_ps(__m128i bytes) {
-    return _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(bytes));
-}
-
-// 128-bit lane k (switch keeps the immediate valid at any -O level).
-AVX512_TARGET static inline __m128i lane128(__m512i v, int k) {
-    switch (k) {
-        case 0: return _mm512_castsi512_si128(v);
-        case 1: return _mm512_extracti32x4_epi32(v, 1);
-        case 2: return _mm512_extracti32x4_epi32(v, 2);
-        default: return _mm512_extracti32x4_epi32(v, 3);
-    }
-}
-
-AVX512_TARGET static void h_single(const uint8_t* src, const Plan& p, float* dst, int64_t px0, int64_t px1) {
-    const __m512i byte_mask = _mm512_set1_epi32(0xFF);
-    const float* w = p.weights;
-    const int32_t* sh = p.shifts;
-    const int64_t ws = p.ws;
-    for (int64_t i = px0; i < px1; i += 16) {
-        const __m512i g = _mm512_i32gather_epi32(_mm512_load_si512(p.offsets + i), src, 1);
-        __m512 sum = _mm512_setzero_ps();
-        sum = madd(sum, _mm512_cvtepi32_ps(_mm512_and_si512(g, byte_mask)), _mm512_load_ps(w + i));
-        sum = madd(sum, _mm512_cvtepi32_ps(_mm512_and_si512(_mm512_srlv_epi32(g, _mm512_load_si512(sh + ws + i)), byte_mask)),
-                   _mm512_load_ps(w + ws + i));
-        sum = madd(sum, _mm512_cvtepi32_ps(_mm512_and_si512(_mm512_srlv_epi32(g, _mm512_load_si512(sh + 2 * ws + i)), byte_mask)),
-                   _mm512_load_ps(w + 2 * ws + i));
-        sum = madd(sum, _mm512_cvtepi32_ps(_mm512_and_si512(_mm512_srlv_epi32(g, _mm512_load_si512(sh + 3 * ws + i)), byte_mask)),
-                   _mm512_load_ps(w + 3 * ws + i));
-        _mm512_store_ps(dst + (i - px0), sum);
-    }
-}
-
-AVX512_TARGET static void h_rgba(const uint8_t* src, const Plan& p, float* dst, int64_t px0, int64_t px1) {
-    const float* w = p.weights;
-    const int64_t ws = p.ws, os = p.os;
-    for (int64_t px = px0; px < px1; px += 16) {
-        const __m512i g0 = _mm512_i32gather_epi32(_mm512_load_si512(p.offsets + px), src, 1);
-        const __m512i g1 = _mm512_i32gather_epi32(_mm512_load_si512(p.offsets + os + px), src, 1);
-        const __m512i g2 = _mm512_i32gather_epi32(_mm512_load_si512(p.offsets + 2 * os + px), src, 1);
-        const __m512i g3 = _mm512_i32gather_epi32(_mm512_load_si512(p.offsets + 3 * os + px), src, 1);
-        const int64_t e = px * 4;
-        float* d = dst + (px - px0) * 4;
-        for (int k = 0; k < 4; ++k) {
-            const float* wk = w + e + 16 * k;
-            __m512 sum = _mm512_setzero_ps();
-            sum = madd(sum, u8_to_ps(lane128(g0, k)), _mm512_load_ps(wk));
-            sum = madd(sum, u8_to_ps(lane128(g1, k)), _mm512_load_ps(wk + ws));
-            sum = madd(sum, u8_to_ps(lane128(g2, k)), _mm512_load_ps(wk + 2 * ws));
-            sum = madd(sum, u8_to_ps(lane128(g3, k)), _mm512_load_ps(wk + 3 * ws));
-            _mm512_store_ps(d + 16 * k, sum);
-        }
-    }
-}
-
-// NHWC C=2/3 with VBMI: one dword per source pixel, vpermb compacts the C used
-// bytes of the 16 dwords into 16*C contiguous bytes (= output element order).
-template <int C>
-AVX512_VBMI_TARGET static void h_pix_vbmi(const uint8_t* src, const Plan& p, float* dst, int64_t px0, int64_t px1) {
-    alignas(64) static const uint8_t kPerm[64] = {
-#define PB(j) static_cast<uint8_t>(((j) / C) * 4 + (j) % C)
-        PB(0), PB(1), PB(2), PB(3), PB(4), PB(5), PB(6), PB(7), PB(8), PB(9), PB(10), PB(11), PB(12), PB(13), PB(14), PB(15),
-        PB(16), PB(17), PB(18), PB(19), PB(20), PB(21), PB(22), PB(23), PB(24), PB(25), PB(26), PB(27), PB(28), PB(29), PB(30), PB(31),
-        PB(32), PB(33), PB(34), PB(35), PB(36), PB(37), PB(38), PB(39), PB(40), PB(41), PB(42), PB(43), PB(44), PB(45), PB(46), PB(47),
-        PB(48), PB(49), PB(50), PB(51), PB(52), PB(53), PB(54), PB(55), PB(56), PB(57), PB(58), PB(59), PB(60), PB(61), PB(62), PB(63)
-#undef PB
-    };
-    const __m512i perm = _mm512_load_si512(kPerm);
-    const float* w = p.weights;
-    const int64_t ws = p.ws, os = p.os;
-    for (int64_t px = px0; px < px1; px += 16) {
-        const __m512i g0 = _mm512_permutexvar_epi8(perm, _mm512_i32gather_epi32(_mm512_load_si512(p.offsets + px), src, 1));
-        const __m512i g1 = _mm512_permutexvar_epi8(perm, _mm512_i32gather_epi32(_mm512_load_si512(p.offsets + os + px), src, 1));
-        const __m512i g2 = _mm512_permutexvar_epi8(perm, _mm512_i32gather_epi32(_mm512_load_si512(p.offsets + 2 * os + px), src, 1));
-        const __m512i g3 = _mm512_permutexvar_epi8(perm, _mm512_i32gather_epi32(_mm512_load_si512(p.offsets + 3 * os + px), src, 1));
-        const int64_t e = px * C;
-        float* d = dst + (px - px0) * C;
-        for (int k = 0; k < C; ++k) {
-            const float* wk = w + e + 16 * k;
-            __m512 sum = _mm512_setzero_ps();
-            sum = madd(sum, u8_to_ps(lane128(g0, k)), _mm512_load_ps(wk));
-            sum = madd(sum, u8_to_ps(lane128(g1, k)), _mm512_load_ps(wk + ws));
-            sum = madd(sum, u8_to_ps(lane128(g2, k)), _mm512_load_ps(wk + 2 * ws));
-            sum = madd(sum, u8_to_ps(lane128(g3, k)), _mm512_load_ps(wk + 3 * ws));
-            _mm512_store_ps(d + 16 * k, sum);
-        }
-    }
-}
-
-// NHWC RGB without VBMI (v0.2.0 method): pshufb inside 128-bit lanes, then
-// stitch the 4x12 bytes through a small stack buffer.
-AVX512_TARGET static void h_rgb_pshufb(const uint8_t* src, const Plan& p, float* dst, int64_t px0, int64_t px1) {
-    const __m512i compact = _mm512_broadcast_i32x4(_mm_setr_epi8(
-        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1));
-    alignas(64) uint8_t packed[4][64];
-    const float* w = p.weights;
-    const int64_t ws = p.ws, os = p.os;
-    for (int64_t px = px0; px < px1; px += 16) {
-        for (int tap = 0; tap < 4; ++tap) {
-            const __m512i rgb = _mm512_shuffle_epi8(
-                _mm512_i32gather_epi32(_mm512_load_si512(p.offsets + tap * os + px), src, 1), compact);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(packed[tap] + 0), lane128(rgb, 0));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(packed[tap] + 12), lane128(rgb, 1));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(packed[tap] + 24), lane128(rgb, 2));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(packed[tap] + 36), lane128(rgb, 3));
-        }
-        const int64_t e = px * 3;
-        float* d = dst + (px - px0) * 3;
-        for (int k = 0; k < 3; ++k) {
-            const float* wk = w + e + 16 * k;
-            __m512 sum = _mm512_setzero_ps();
-            for (int tap = 0; tap < 4; ++tap) {
-                sum = madd(sum, u8_to_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(packed[tap] + 16 * k))),
-                           _mm512_load_ps(wk + tap * ws));
-            }
-            _mm512_store_ps(d + 16 * k, sum);
-        }
-    }
-}
-
-// Generic: one dword gather per output element per tap (NHWC C=2 without VBMI).
-AVX512_TARGET static void h_per_tap(const uint8_t* src, const Plan& p, float* dst, int64_t px0, int64_t px1) {
-    const __m512i byte_mask = _mm512_set1_epi32(0xFF);
-    const float* w = p.weights;
-    const int64_t ws = p.ws, os = p.os;
-    for (int64_t i = px0 * p.ce; i < px1 * p.ce; i += 16) {
-        __m512 sum = _mm512_setzero_ps();
-        for (int tap = 0; tap < 4; ++tap) {
-            const __m512i g = _mm512_i32gather_epi32(_mm512_load_si512(p.offsets + tap * os + i), src, 1);
-            sum = madd(sum, _mm512_cvtepi32_ps(_mm512_and_si512(g, byte_mask)), _mm512_load_ps(w + tap * ws + i));
-        }
-        _mm512_store_ps(dst + (i - px0 * p.ce), sum);
-    }
-}
-
-template<int C>
-AVX512_TARGET static void horizontal_fp32_nhwc(const float* src,const Plan& p,
-                                                float* dst,int64_t px0,int64_t px1) {
-    constexpr int block=16*C;
-    const int64_t first=px0*C, last=px1*C;
-    for(int64_t base=first;base<last;base+=block) {
-        for(int j=0;j<C;++j) {
-            const int64_t i=base+j*16;
-            if(i>=last)break;
-            __m512 sum=_mm512_setzero_ps();
-            for(int tap=0;tap<4;++tap) {
-                const __m512i idx=_mm512_loadu_si512(p.offsets+tap*p.os+i);
-                const __m512 val=_mm512_i32gather_ps(idx,src,4);
-                const __m512 wt=_mm512_loadu_ps(p.weights+tap*p.ws+i);
-                sum=_mm512_add_ps(sum,_mm512_mul_ps(val,wt));
-            }
-            _mm512_storeu_ps(dst+(i-first),sum);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // FP32 NHWC fast horizontal paths (v0.5.0). Same per-tap accumulation order as
 // the generic gather path -> bit-identical output.
@@ -766,6 +590,27 @@ AVX512_VBMI_TARGET static void bc_c3(const float* src, const Plan& p, float* dst
     }
 }
 
+template<int C>
+AVX512_TARGET static void horizontal_fp32_nhwc(const float* src,const Plan& p,
+                                                float* dst,int64_t px0,int64_t px1) {
+    constexpr int block=16*C;
+    const int64_t first=px0*C, last=px1*C;
+    for(int64_t base=first;base<last;base+=block) {
+        for(int j=0;j<C;++j) {
+            const int64_t i=base+j*16;
+            if(i>=last)break;
+            __m512 sum=_mm512_setzero_ps();
+            for(int tap=0;tap<4;++tap) {
+                const __m512i idx=_mm512_loadu_si512(p.offsets+tap*p.os+i);
+                const __m512 val=_mm512_i32gather_ps(idx,src,4);
+                const __m512 wt=_mm512_loadu_ps(p.weights+tap*p.ws+i);
+                sum=_mm512_add_ps(sum,_mm512_mul_ps(val,wt));
+            }
+            _mm512_storeu_ps(dst+(i-first),sum);
+        }
+    }
+}
+
 AVX512_VBMI_TARGET static void horizontal(const float* src,const Plan& p,float* dst,
                                       int64_t px0,int64_t px1, bool dmr_prefetchrst2, bool dmr_movrs) {
     switch (p.fast) {
@@ -830,12 +675,10 @@ AVX512_VBMI_TARGET static void bicubic_resize_driver_base(
     const std::shared_ptr<const Plan> plan_ptr = get_plan(
         channels, channels_last, height_in, width_in, height_out, width_out, align_corners);
     const Plan& p = *plan_ptr;
-    const Options opt = opt_snapshot();   // driver-only knobs, one snapshot per call
 
     const int64_t planes = channels_last ? 1 : channels;
     const int64_t row_count = batches * planes * height_out;
     const int64_t in_row_bytes = width_in * p.ce;
-    const int64_t total_input_bytes = batches * channels * height_in * width_in;
     const int64_t rs = p.ring_stride;
 
     int threads = 1;
@@ -909,12 +752,10 @@ DMR_APX_ATTR static void bicubic_resize_driver_apx(
     const std::shared_ptr<const Plan> plan_ptr = get_plan(
         channels, channels_last, height_in, width_in, height_out, width_out, align_corners);
     const Plan& p = *plan_ptr;
-    const Options opt = opt_snapshot();   // driver-only knobs, one snapshot per call
 
     const int64_t planes = channels_last ? 1 : channels;
     const int64_t row_count = batches * planes * height_out;
     const int64_t in_row_bytes = width_in * p.ce;
-    const int64_t total_input_bytes = batches * channels * height_in * width_in;
     const int64_t rs = p.ring_stride;
 
     int threads = 1;
